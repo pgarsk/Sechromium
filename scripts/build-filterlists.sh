@@ -551,8 +551,9 @@ class Preprocessor:
                 return None, "only entity/regex domains"
             domains = "|".join(kept)
 
-        if domains is None and pattern.strip("*|^") == "":
-            return None, "matches every URL on every site"
+        if (domains is None and pattern.strip("*|^") == "" and
+                not types_pos and not activations):
+            return None, "matches every request on every site"
 
         out_opts = []
         # Positive types first, then negated ones: RuleParser derives the
