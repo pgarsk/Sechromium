@@ -7,7 +7,8 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 | Strikte TLS-Richtlinie | `tls/01…03` | `chrome://flags/#sechromium-strict-tls` (Standard: an) |
 | Werbe- und Trackerblocker | `adblock/01…04` | `chrome://flags/#sechromium-adblock` (Standard: an); pro Seite: Website-Einstellungen › Werbung |
 | Branding, Seiteninfo (TLS + Post-Quanten) | `android/01…02` | – |
-<!-- SECHROMIUM:FEATURE-TABLE -->
+| JavaScript standardmäßig blockiert (NoScript) | `privacy/01` | Seiteninfo › Berechtigungen › JavaScript bzw. Website-Einstellungen |
+| Anti-Fingerprinting (pro Seite randomisiert) | `privacy/02…08` | `chrome://flags/#fingerprinting-*`, `#reduced-system-info`, `#spoof-webgl-info` |
 
 ## Strikte TLS-Richtlinie
 
@@ -67,5 +68,24 @@ Nativ über Chromiums `subresource_filter`, nicht über uBlock Origin: Android-C
 - Die ungoogled-Patches sind auf Android ungetestet.
 - `domain_substitution.list` erfasst keine Android-spezifischen Dateien. Dort bleiben Google-Domains im Quelltext.
 - Der Ruleset-Konverter wird aus dem Android-Out-Verzeichnis für den Host gebaut. Schlägt das fehl, baut man ihn in einem eigenen Linux-Out-Verzeichnis und übergibt ihn mit `--converter`.
+
+## JavaScript standardmäßig blockiert
+
+- `JAVASCRIPT` hat den Standardwert BLOCK. Die Freigabe erfolgt pro Seite: Seiteninfo › „JavaScript blockiert“ (3 Taps und ein manueller Reload) oder Website-Einstellungen › JavaScript. Interne Seiten (chrome://, NTP) sind ausgenommen.
+- Warnseiten und Fehlerseiten (`chrome-error://`) führen ihr JavaScript immer aus. Die Strict-TLS-Warnseite funktioniert deshalb auch ohne Freigabe.
+- Folge: Viele Seiten funktionieren erst nach der Freigabe. Ausnahmen gelten pro Seite und dauerhaft.
+
+## Anti-Fingerprinting
+
+Ziel: Cover Your Tracks (EFF) meldet „randomized fingerprint“. Die Werte sind pro Seite (Top-Level-Site) und Sitzung stabil, unterscheiden sich aber zwischen Seiten und nach jedem Neustart. Ein Tracker kann sie deshalb nicht über Seiten hinweg verknüpfen.
+
+- **Seed:** Der Browser übergibt den Renderern `--fingerprinting-session-key`, den SHA-256 einer zufälligen ID pro Profil und Sitzung. Inkognito bekommt einen eigenen Schlüssel. Blink leitet daraus `SHA-256(Schlüssel, API, Top-Level-Site)` ab.
+- **Canvas:** `getImageData`, `toDataURL`, `toBlob` und `convertToBlob` bekommen deterministisches Rauschen, das sich durch erneutes Auslesen nicht herausmitteln lässt. Es ersetzt das unseeded Bromite-Rauschen. Dazu kommen ClientRects- und measureText-Rauschen.
+- **WebGL:** Rauschen auf `readPixels` (RGBA/UNSIGNED_BYTE). Vendor und Renderer werden leer gemeldet.
+- **Audio:** OfflineAudioContext und AnalyserNode (Float-Werte) werden mit einem unhörbaren Faktor pro Seite skaliert.
+- **hardwareConcurrency:** Wert pro Seite zwischen 2 und der echten Kernzahl. Außerdem Reduced System Info.
+- **Global Privacy Control:** Ist an (`Sec-GPC: 1`). DNT wird nicht gesendet. Drittanbieter-Cookies sind blockiert (ungoogled-Standard).
+- **Cover Your Tracks:** Der Test braucht freigegebenes JavaScript auf `coveryourtracks.eff.org` und `firstpartysimulator.net`. In etwa jeder 7. Sitzung liefert hardwareConcurrency auf 8-Kern-Geräten zufällig auf beiden Seiten denselben Wert. Dann reicht es nicht für „randomized“. Ein Neustart des Browsers würfelt neu.
+- **Nicht abgedeckt:** Bildschirm, Zeitzone, Schriften, Sprache, Plattform, Touch, User-Agent/Accept-Header, deviceMemory und Supercookies. Diese Werte sind auf Android ohnehin wenig unterscheidend, bleiben aber konstant.
 
 <!-- SECHROMIUM:FEATURE-SECTIONS -->

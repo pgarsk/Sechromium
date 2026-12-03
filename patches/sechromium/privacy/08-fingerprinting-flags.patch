@@ -1,0 +1,57 @@
+# Sechromium: chrome://flags entries for the fingerprinting protections.
+# The Bromite noise entries become feature toggles, so they can also turn the
+# (now default-on) noise off.
+
+diff --git a/chrome/browser/bromite_flag_entries.h b/chrome/browser/bromite_flag_entries.h
+index ea2a504..d726de6 100644
+--- a/chrome/browser/bromite_flag_entries.h
++++ b/chrome/browser/bromite_flag_entries.h
+@@ -7,17 +7,17 @@
+     {"fingerprinting-client-rects-noise",
+      "Enable get*ClientRects() fingerprint deception",
+      "Scale the output values of Range::getClientRects() and Element::getBoundingClientRect() with a randomly selected factor in the range -0.0003% to 0.0003%, which are recomputed on every document initialization. ungoogled-chromium flag, Bromite feature.",
+-     kOsAll, SINGLE_VALUE_TYPE(switches::kFingerprintingClientRectsNoise)},
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kFingerprintingClientRectsNoise)},
+     {"fingerprinting-canvas-measuretext-noise",
+      "Enable Canvas::measureText() fingerprint deception",
+      "Scale the output values of Canvas::measureText() with a randomly selected factor in the range -0.0003% to 0.0003%, which are recomputed on every document initialization. ungoogled-chromium flag, Bromite feature.",
+-     kOsAll, SINGLE_VALUE_TYPE(switches::kFingerprintingCanvasMeasureTextNoise)},
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kFingerprintingCanvasMeasureTextNoise)},
+     {"max-connections-per-host",
+      flag_descriptions::kMaxConnectionsPerHostName,
+      flag_descriptions::kMaxConnectionsPerHostDescription,
+      kOsAll, MULTI_VALUE_TYPE(kMaxConnectionsPerHostChoices)},
+     {"fingerprinting-canvas-image-data-noise",
+      "Enable Canvas image data fingerprint deception",
+-     "Slightly modifies at most 10 pixels in Canvas image data extracted via JS APIs. ungoogled-chromium flag, Bromite feature.",
+-     kOsAll, SINGLE_VALUE_TYPE(switches::kFingerprintingCanvasImageDataNoise)},
++     "Adds deterministic per-site, per-session noise to canvas image data read with getImageData(), toDataURL(), toBlob() and convertToBlob(). Sechromium / ungoogled-chromium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kFingerprintingCanvasImageDataNoise)},
+ #endif  // CHROME_BROWSER_BROMITE_FLAG_ENTRIES_H_
+diff --git a/chrome/browser/sechromium_flag_entries.h b/chrome/browser/sechromium_flag_entries.h
+index 4d7b9c8..81ad29e 100644
+--- a/chrome/browser/sechromium_flag_entries.h
++++ b/chrome/browser/sechromium_flag_entries.h
+@@ -20,4 +20,22 @@
+      "(EasyList, EasyPrivacy, uBlock filters, Peter Lowe's list). Exceptions "
+      "for single sites: Site settings > Ads. Sechromium flag.",
+      kOsAll, FEATURE_VALUE_TYPE(subresource_filter::kSechromiumAdBlock)},
++    {"fingerprinting-webgl-readpixels-noise",
++     "Enable WebGL readPixels() fingerprint deception",
++     "Adds deterministic per-site, per-session noise to RGBA pixels read with "
++     "WebGL readPixels(). Sechromium flag.",
++     kOsAll,
++     FEATURE_VALUE_TYPE(blink::features::kFingerprintingWebGLReadPixelsNoise)},
++    {"fingerprinting-audio-noise",
++     "Enable Web Audio fingerprint deception",
++     "Scales OfflineAudioContext results and AnalyserNode float data by an "
++     "inaudible per-site, per-session factor. Sechromium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kFingerprintingAudioNoise)},
++    {"fingerprinting-hardware-concurrency-noise",
++     "Enable navigator.hardwareConcurrency fingerprint deception",
++     "Reports a per-site, per-session value between 2 and the real number of "
++     "cores. Takes precedence over Reduced System Info. Sechromium flag.",
++     kOsAll,
++     FEATURE_VALUE_TYPE(
++         blink::features::kFingerprintingHardwareConcurrencyNoise)},
+ #endif  // CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_
