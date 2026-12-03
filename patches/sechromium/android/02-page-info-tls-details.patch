@@ -1,0 +1,194 @@
+Sechromium Android Page Info: say explicitly whether the TLS/QUIC key
+exchange was post-quantum. Chromium 158 already offers X25519MLKEM768 first
+by default (net::kDefaultSSLSupportedGroups) and falls back to a classical
+group (X25519/P-256/P-384) without any prompt when the server does not
+support it. This patch makes that visible: PageInfo computes a line
+"Post-quantum key exchange: yes (X25519MLKEM768)" / "no (X25519)" / "no"
+from SSLInfo::key_exchange_group (any ML-KEM/Kyber code point counts as
+post-quantum) and (1) appends it to the connection details shown in the
+Android Page Info "Connection" sub-page, below the existing TLS version and
+cipher / key-exchange sentences, (2) adds it as the subtitle of the
+connection row in the main Page Info view (tap on the lock icon), and
+(3) adds it to the QWAC-feature connection security view. No Java changes;
+three new grit strings in page_info_strings.grdp. Applies on top of
+ungoogled-chromium 158.0.8127.107-1 (no ungoogled patch touches these files).
+
+--- a/components/page_info/android/connection_security_controller_android.cc
++++ b/components/page_info/android/connection_security_controller_android.cc
+@@ -90,6 +90,18 @@ void ConnectionSecurityControllerAndroid::SetIdentityInfo(
+   std::unique_ptr<PageInfoUI::SecurityDescription> security_description =
+       GetSecurityDescription(identity_info);
+ 
++  // Sechromium: also state whether the key exchange was post-quantum in this
++  // (QWAC-feature) connection security view.
++  if (security_description->type ==
++          PageInfoUI::SecurityDescriptionType::CONNECTION &&
++      !identity_info.post_quantum_key_exchange_status.empty()) {
++    if (!security_description->details.empty()) {
++      security_description->details += u"\n\n";
++    }
++    security_description->details +=
++        identity_info.post_quantum_key_exchange_status;
++  }
++
+   int icon_id = page_info_client_->GetJavaResourceId(
+       PageInfoUI::GetIdentityIconID(identity_info.identity_status));
+   int icon_color_id = page_info_client_->GetJavaResourceId(
+--- a/components/page_info/android/page_info_controller_android.cc
++++ b/components/page_info/android/page_info_controller_android.cc
+@@ -113,6 +113,19 @@ void PageInfoControllerAndroid::SetIdentityInfo(
+       (identity_info.safe_browsing_status ==
+        PageInfo::SAFE_BROWSING_STATUS_WARNABLE_SUSPICIOUS_SITE);
+ 
++  // Sechromium: show whether the key exchange was post-quantum directly in the
++  // connection row of the main page info view (tapping the lock icon), not only
++  // in the "Details" connection sub-page.
++  if (security_description->type ==
++          PageInfoUI::SecurityDescriptionType::CONNECTION &&
++      !identity_info.post_quantum_key_exchange_status.empty()) {
++    if (!security_description->details.empty()) {
++      security_description->details += u"\n";
++    }
++    security_description->details +=
++        identity_info.post_quantum_key_exchange_status;
++  }
++
+   if (base::FeatureList::IsEnabled(net::features::kVerifyQWACs)) {
+     if (PageInfo::IsFileOrInternalPage(url_)) {
+       // On Desktop, when PageInfo::IsFileOrInternalPage returns true, an
+--- a/components/page_info/page_info.cc
++++ b/components/page_info/page_info.cc
+@@ -20,6 +20,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
+@@ -348,6 +349,48 @@ void RecordSlicedContentSettingsHistogram(std::string_view base_histogram,
+       base::StrCat({base_histogram, GetSurfaceHistogramSuffix(surface)}), type);
+ }
+ 
++// Sechromium: returns true if `group` (a TLS NamedGroup code point, as
++// reported in SSLInfo::key_exchange_group) is a post-quantum or hybrid
++// post-quantum key agreement. Every ML-KEM / Kyber code point from the IANA
++// "TLS Supported Groups" registry is listed, not only the ones the bundled
++// BoringSSL implements, so this stays correct across BoringSSL rolls.
++bool IsPostQuantumKeyExchangeGroup(uint16_t group) {
++  switch (group) {
++    case 0x0200:  // MLKEM512
++    case 0x0201:  // MLKEM768
++    case 0x0202:  // MLKEM1024 (SSL_GROUP_MLKEM1024)
++    case 0x11eb:  // SecP256r1MLKEM768
++    case 0x11ec:  // X25519MLKEM768 (SSL_GROUP_X25519_MLKEM768)
++    case 0x11ed:  // SecP384r1MLKEM1024
++    case 0x6399:  // X25519Kyber768Draft00 (obsolete pre-standard hybrid)
++    case 0x639a:  // SecP256r1Kyber768Draft00 (obsolete pre-standard hybrid)
++      return true;
++    default:
++      return false;
++  }
++}
++static_assert(SSL_GROUP_X25519_MLKEM768 == 0x11ec);
++static_assert(SSL_GROUP_MLKEM1024 == 0x0202);
++
++// Sechromium: returns the one-line, user-visible "Post-quantum key exchange:
++// yes/no (<group>)" text for the negotiated key exchange `group` (0 if the
++// connection did not use a named group, e.g. TLS 1.2 with RSA key exchange).
++std::u16string GetPostQuantumKeyExchangeStatus(uint16_t group) {
++  if (group == 0) {
++    return l10n_util::GetStringUTF16(
++        IDS_PAGE_INFO_SECURITY_TAB_POST_QUANTUM_KEY_EXCHANGE_NO);
++  }
++  const char* group_name = SSL_get_group_name(group);
++  const std::u16string group_label =
++      group_name ? ASCIIToUTF16(group_name)
++                 : ASCIIToUTF16(base::StringPrintf("0x%04X", group));
++  return l10n_util::GetStringFUTF16(
++      IsPostQuantumKeyExchangeGroup(group)
++          ? IDS_PAGE_INFO_SECURITY_TAB_POST_QUANTUM_KEY_EXCHANGE_YES_WITH_GROUP
++          : IDS_PAGE_INFO_SECURITY_TAB_POST_QUANTUM_KEY_EXCHANGE_NO_WITH_GROUP,
++      group_label);
++}
++
+ }  // namespace
+ 
+ using PermissionInfo = PageInfo::PermissionInfo;
+@@ -1219,6 +1262,7 @@ void PageInfo::ComputeUIInputs(const GURL& url) {
+   // TODO(wtc): Bug 1198735: report mixed/unsafe content for unencrypted and
+   // weakly encrypted connections.
+   site_connection_status_ = SITE_CONNECTION_STATUS_UNKNOWN;
++  post_quantum_key_exchange_status_.clear();
+ 
+   std::u16string subject_name(GetSubjectNameForDisplay());
+   if (subject_name.empty()) {
+@@ -1292,6 +1336,15 @@ void PageInfo::ComputeUIInputs(const GURL& url) {
+           IDS_PAGE_INFO_SECURITY_TAB_ENCRYPTION_DETAILS, ASCIIToUTF16(cipher),
+           ASCIIToUTF16(mac), ASCIIToUTF16(key_exchange));
+     }
++
++    // Sechromium: always state explicitly whether the key exchange was
++    // post-quantum. Post-quantum (X25519MLKEM768) is offered first by default;
++    // servers without support silently get a classical group, and this line is
++    // how the user can tell the difference.
++    post_quantum_key_exchange_status_ = GetPostQuantumKeyExchangeStatus(
++        visible_security_state.key_exchange_group);
++    site_connection_details_ += u"\n\n";
++    site_connection_details_ += post_quantum_key_exchange_status_;
+   }
+ 
+   // Check if a user decision has been made to allow or deny certificates with
+@@ -1736,6 +1789,7 @@ void PageInfo::PresentSiteIdentity() {
+ 
+   info.connection_status = site_connection_status_;
+   info.connection_status_description = UTF16ToUTF8(site_connection_details_);
++  info.post_quantum_key_exchange_status = post_quantum_key_exchange_status_;
+   info.identity_status = site_identity_status_;
+   info.safe_browsing_status = safe_browsing_status_;
+   info.safe_browsing_details = safe_browsing_details_;
+--- a/components/page_info/page_info.h
++++ b/components/page_info/page_info.h
+@@ -469,6 +469,11 @@ class PageInfo : private content_settings::CookieControlsObserver,
+   // displayed in the UI.
+   std::u16string site_connection_details_;
+ 
++  // Sechromium: one-line "Post-quantum key exchange: yes/no (<group>)" text
++  // for an established TLS/QUIC connection; empty if there is none. It is also
++  // appended to |site_connection_details_|.
++  std::u16string post_quantum_key_exchange_status_;
++
+   // For websites that provided an EV certificate |orgainization_name_|
+   // contains the organization name of the certificate. In all other cases
+   // |organization_name| is an empty string. This string will be displayed in
+--- a/components/page_info/page_info_ui.h
++++ b/components/page_info/page_info_ui.h
+@@ -153,6 +153,10 @@ class PageInfoUI {
+     // Textual description of the site's connection status that is displayed to
+     // the user.
+     std::string connection_status_description;
++    // Sechromium: one-line, user-visible statement of whether the connection's
++    // key exchange was post-quantum, e.g. "Post-quantum key exchange: yes
++    // (X25519MLKEM768)". Empty if there is no established TLS/QUIC connection.
++    std::u16string post_quantum_key_exchange_status;
+     // Set when the user has explicitly bypassed an SSL error for this host
+     // and/or the user has explicitly bypassed an HTTP warning (from HTTPS-First
+     // Mode) for this host. When `show_ssl_decision_revoke_button` is true, the
+--- a/components/page_info_strings.grdp
++++ b/components/page_info_strings.grdp
+@@ -168,6 +168,15 @@
+     <message name="IDS_PAGE_INFO_SECURITY_TAB_SSL_VERSION" desc="This message gives the version of the SSL protocol used to protect the HTTPS connection.">
+       The connection uses <ph name="SSL_VERSION">$1<ex>TLS 1.0</ex></ph>.
+     </message>
++    <message name="IDS_PAGE_INFO_SECURITY_TAB_POST_QUANTUM_KEY_EXCHANGE_YES_WITH_GROUP" desc="Sechromium: Line in the page info connection details stating that the HTTPS connection's key exchange is protected against future quantum computers (post-quantum cryptography, e.g. the hybrid ML-KEM group X25519MLKEM768). GROUP is the technical name of the negotiated TLS key exchange group and must not be translated. 'yes' answers the question in the label.">
++      Post-quantum key exchange: yes (<ph name="GROUP">$1<ex>X25519MLKEM768</ex></ph>)
++    </message>
++    <message name="IDS_PAGE_INFO_SECURITY_TAB_POST_QUANTUM_KEY_EXCHANGE_NO_WITH_GROUP" desc="Sechromium: Line in the page info connection details stating that the HTTPS connection's key exchange is NOT post-quantum, because the site only supports a classical key exchange. GROUP is the technical name of the negotiated TLS key exchange group and must not be translated. 'no' answers the question in the label.">
++      Post-quantum key exchange: no (<ph name="GROUP">$1<ex>X25519</ex></ph>)
++    </message>
++    <message name="IDS_PAGE_INFO_SECURITY_TAB_POST_QUANTUM_KEY_EXCHANGE_NO" desc="Sechromium: Line in the page info connection details stating that the HTTPS connection's key exchange is NOT post-quantum. Used when the connection did not negotiate a named key exchange group (e.g. legacy TLS 1.2 RSA key exchange). 'no' answers the question in the label.">
++      Post-quantum key exchange: no
++    </message>
+     <message name="IDS_PAGE_INFO_SECURITY_TAB_UNKNOWN_PARTY" desc="The default name used when we did not find a principal name.">
+       unknown name
+     </message>

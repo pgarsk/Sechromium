@@ -1,0 +1,181 @@
+# Sechromium strict TLS (2/3): network service plumbing (SSLConfig fields, exception list, probe result query, SSLConfigClient::Flush).
+
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 7fec06b..e2ba901 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -65,6 +65,7 @@
+ #include "components/variations/net/variations_http_headers.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "net/base/features.h"
++#include "net/base/host_port_pair.h"
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
+@@ -104,6 +105,7 @@
+ #include "net/http/http_request_headers.h"
+ #include "net/http/http_server_properties.h"
+ #include "net/http/http_transaction_factory.h"
++#include "net/socket/ssl_client_socket.h"
+ #include "net/http/transport_security_state.h"
+ #include "net/log/net_log_source_type.h"
+ #include "net/net_buildflags.h"
+@@ -1958,6 +1960,30 @@ void NetworkContext::ClearDomainReliability(
+   std::move(callback).Run();
+ }
+ 
++void NetworkContext::GetStrictTlsProbeResult(
++    const std::string& host,
++    uint16_t port,
++    GetStrictTlsProbeResultCallback callback) {
++  net::HttpNetworkSession* http_session =
++      url_request_context_->http_transaction_factory()->GetSession();
++  if (!http_session) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  std::optional<net::StrictTlsProbeResult> probe =
++      http_session->ssl_client_context()->GetStrictTlsProbeResult(
++          net::HostPortPair(host, port));
++  if (!probe) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  auto result = mojom::StrictTlsProbeResult::New();
++  result->version = probe->version;
++  result->cipher_suite = probe->cipher_suite;
++  result->key_exchange_group = probe->key_exchange_group;
++  std::move(callback).Run(std::move(result));
++}
++
+ void NetworkContext::CloseAllConnections(CloseAllConnectionsCallback callback) {
+   net::HttpNetworkSession* http_session =
+       url_request_context_->http_transaction_factory()->GetSession();
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+index e2f460d..c7f000c 100644
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -355,6 +355,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+                               DomainReliabilityClearMode mode,
+                               ClearDomainReliabilityCallback callback) override;
+   void CloseAllConnections(CloseAllConnectionsCallback callback) override;
++  void GetStrictTlsProbeResult(
++      const std::string& host,
++      uint16_t port,
++      GetStrictTlsProbeResultCallback callback) override;
+   void CloseIdleConnections(CloseIdleConnectionsCallback callback) override;
+   void SetNetworkConditions(
+       const base::UnguessableToken& throttling_profile_id,
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+index 858f61f..f5abad8 100644
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -1440,6 +1440,11 @@ interface NetworkContext {
+   // Closes all open connections within this context.
+   CloseAllConnections() => ();
+ 
++  // Sechromium: returns what `host`:`port` negotiated in the most recent probe
++  // handshake made after a connection failed the strict TLS policy, if any.
++  GetStrictTlsProbeResult(string host, uint16 port)
++      => (StrictTlsProbeResult? result);
++
+   // Close all idle connections for the HTTP network session used by
+   // this context.
+   CloseIdleConnections() => ();
+diff --git a/services/network/public/mojom/ssl_config.mojom b/services/network/public/mojom/ssl_config.mojom
+index 81b8b41..16f50c0 100644
+--- a/services/network/public/mojom/ssl_config.mojom
++++ b/services/network/public/mojom/ssl_config.mojom
+@@ -97,9 +97,31 @@ struct SSLConfig {
+   // TLS Trust Anchor IDs that are configured as trusted, encoded in the TLS
+   // list binary representation.
+   array<uint8> trust_anchor_ids;
++
++  // Sechromium strict TLS policy: only TLS 1.3 with
++  // TLS_CHACHA20_POLY1305_SHA256, except for the hosts in
++  // `strict_tls_exceptions` (host -> minimum protocol version the user
++  // approved).
++  bool strict_tls = false;
++  map<string, SSLVersion> strict_tls_exceptions;
++};
++
++// Sechromium: what a server negotiated in the probe handshake that runs
++// without the strict TLS policy after the strict handshake failed.
++struct StrictTlsProbeResult {
++  // SSL_PROTOCOL_VERSION_* (0x0303 = TLS 1.2, 0x0304 = TLS 1.3).
++  uint16 version;
++  // IANA cipher suite id.
++  uint16 cipher_suite;
++  // IANA named group id (0 if unknown).
++  uint16 key_exchange_group;
+ };
+ 
+ // Receives SSL configuration updates.
+ interface SSLConfigClient {
+   OnSSLConfigUpdated(SSLConfig ssl_config);
++
++  // Sechromium: replies once all previously sent configuration updates have
++  // been applied.
++  Flush() => ();
+ };
+diff --git a/services/network/ssl_config_service_mojo.cc b/services/network/ssl_config_service_mojo.cc
+index 9086945..d6c030a 100644
+--- a/services/network/ssl_config_service_mojo.cc
++++ b/services/network/ssl_config_service_mojo.cc
+@@ -82,6 +82,12 @@ void SSLConfigServiceMojo::OnSSLConfigUpdated(mojom::SSLConfigPtr ssl_config) {
+   }
+ }
+ 
++void SSLConfigServiceMojo::Flush(FlushCallback callback) {
++  // Messages on this pipe are processed in order, so every update sent before
++  // this call has been applied.
++  std::move(callback).Run();
++}
++
+ net::SSLContextConfig SSLConfigServiceMojo::GetSSLContextConfig() {
+   return ssl_context_config_;
+ }
+diff --git a/services/network/ssl_config_service_mojo.h b/services/network/ssl_config_service_mojo.h
+index 58c1517..12de5c6 100644
+--- a/services/network/ssl_config_service_mojo.h
++++ b/services/network/ssl_config_service_mojo.h
+@@ -46,6 +46,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) SSLConfigServiceMojo
+ 
+   // mojom::SSLConfigClient implementation:
+   void OnSSLConfigUpdated(const mojom::SSLConfigPtr ssl_config) override;
++  void Flush(FlushCallback callback) override;
+ 
+   // net::SSLConfigService implementation:
+   net::SSLContextConfig GetSSLContextConfig() override;
+diff --git a/services/network/ssl_config_type_converter.cc b/services/network/ssl_config_type_converter.cc
+index 0871ff5..9581b5b 100644
+--- a/services/network/ssl_config_type_converter.cc
++++ b/services/network/ssl_config_type_converter.cc
+@@ -64,6 +64,12 @@ net::SSLContextConfig MojoSSLConfigToSSLContextConfig(
+   }
+   net_config.trust_anchor_ids = mojo_config->trust_anchor_ids;
+ 
++  net_config.strict_tls = mojo_config->strict_tls;
++  for (const auto& [host, min_version] : mojo_config->strict_tls_exceptions) {
++    net_config.strict_tls_exceptions[host] =
++        MojoSSLVersionToNetSSLVersion(min_version);
++  }
++
+   return net_config;
+ }
+ 
+diff --git a/services/network/test/test_network_context.h b/services/network/test/test_network_context.h
+index fe6ca72..daf4f50 100644
+--- a/services/network/test/test_network_context.h
++++ b/services/network/test/test_network_context.h
+@@ -168,6 +168,10 @@ class TestNetworkContext : public mojom::NetworkContext {
+       mojom::SignedExchangeReportPtr report,
+       const net::NetworkAnonymizationKey& network_anonymization_key) override {}
+   void CloseAllConnections(CloseAllConnectionsCallback callback) override {}
++  void GetStrictTlsProbeResult(
++      const std::string& host,
++      uint16_t port,
++      GetStrictTlsProbeResultCallback callback) override {}
+   void CloseIdleConnections(CloseIdleConnectionsCallback callback) override {}
+   void SetNetworkConditions(
+       const base::UnguessableToken& throttling_profile_id,

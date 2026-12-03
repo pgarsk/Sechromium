@@ -1,0 +1,229 @@
+name: Build
+
+# Chained Chromium build that fits GitHub's standard runners (6 h per job):
+# up to 12 stages, each continuing the build directory of the previous one.
+# Started manually for test builds (debug-signed APK as workflow artifact)
+# and called by release.yml for releases (signed there, outside the build).
+#
+# resume: "latest" continues from the newest saved build directory of the
+# same Chromium version and configuration (also from earlier runs, e.g. a
+# run that stopped at a compile error); "none" builds from scratch; a run id
+# continues from that run.
+on:
+  workflow_dispatch:
+    inputs:
+      official:
+        description: 'Official build (ThinLTO; needs a big self-hosted runner)'
+        type: boolean
+        default: false
+      resume:
+        description: 'latest | none | <run id>'
+        type: string
+        default: latest
+  workflow_call:
+    inputs:
+      official: { type: boolean, default: false }
+      version: { type: string, required: true }
+      resume: { type: string, default: latest }
+    outputs:
+      apk_artifact:
+        value: ${{ jobs.setup.outputs.apk_artifact }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      official: ${{ steps.cfg.outputs.official }}
+      version: ${{ steps.cfg.outputs.version }}
+      state_prefix: ${{ steps.cfg.outputs.state_prefix }}
+      apk_artifact: ${{ steps.cfg.outputs.apk_artifact }}
+      resume_artifact: ${{ steps.resume.outputs.name }}
+      resume_run_id: ${{ steps.resume.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configuration
+        id: cfg
+        env:
+          OFFICIAL: ${{ inputs.official }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          chromium="$(sed 's/-[0-9]*$//' UNGOOGLED_VERSION)"
+          config=$([[ "$OFFICIAL" == true ]] && echo official || echo default)
+          version="${VERSION:-test-${GITHUB_SHA::12}}"
+          {
+            echo "official=$([[ "$OFFICIAL" == true ]] && echo true || echo false)"
+            echo "version=$version"
+            # The build directory is only reused for the same Chromium version,
+            # ungoogled release and configuration.
+            echo "state_prefix=state-$(cat UNGOOGLED_VERSION)-$config"
+            echo "apk_artifact=sechromium-$version-apk"
+          } | tee -a "$GITHUB_OUTPUT"
+      - name: Build directory to resume from
+        id: resume
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME: ${{ inputs.resume }}
+          PREFIX: ${{ steps.cfg.outputs.state_prefix }}
+        run: |
+          [[ "$RESUME" == none ]] && exit 0
+          # Newest non-expired state artifact with our prefix (optionally of one run).
+          sel='[.artifacts[] | select(.expired | not) | select(.name | startswith($p + "-"))'
+          [[ "$RESUME" =~ ^[0-9]+$ ]] && sel+=" | select(.workflow_run.id == $RESUME)"
+          sel+='] | sort_by(.created_at) | last // empty | "\(.name) \(.workflow_run.id)"'
+          found="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" | jq -r --arg p "$PREFIX" "$sel")"
+          if [[ -n "$found" ]]; then
+            echo "Resuming from ${found% *} (run ${found#* })"
+            echo "name=${found% *}" >>"$GITHUB_OUTPUT"
+            echo "run_id=${found#* }" >>"$GITHUB_OUTPUT"
+          else
+            echo "No saved build directory; building from scratch."
+          fi
+
+  stage1:
+    needs: setup
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 1
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.setup.outputs.resume_artifact }}
+      prev_run_id: ${{ needs.setup.outputs.resume_run_id }}
+  stage2:
+    needs: [setup, stage1]
+    if: needs.stage1.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 2
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage1.outputs.state_artifact }}
+  stage3:
+    needs: [setup, stage2]
+    if: needs.stage2.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 3
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage2.outputs.state_artifact }}
+  stage4:
+    needs: [setup, stage3]
+    if: needs.stage3.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 4
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage3.outputs.state_artifact }}
+  stage5:
+    needs: [setup, stage4]
+    if: needs.stage4.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 5
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage4.outputs.state_artifact }}
+  stage6:
+    needs: [setup, stage5]
+    if: needs.stage5.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 6
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage5.outputs.state_artifact }}
+  stage7:
+    needs: [setup, stage6]
+    if: needs.stage6.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 7
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage6.outputs.state_artifact }}
+  stage8:
+    needs: [setup, stage7]
+    if: needs.stage7.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 8
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage7.outputs.state_artifact }}
+  stage9:
+    needs: [setup, stage8]
+    if: needs.stage8.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 9
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage8.outputs.state_artifact }}
+  stage10:
+    needs: [setup, stage9]
+    if: needs.stage9.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 10
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage9.outputs.state_artifact }}
+  stage11:
+    needs: [setup, stage10]
+    if: needs.stage10.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 11
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage10.outputs.state_artifact }}
+  stage12:
+    needs: [setup, stage11]
+    if: needs.stage11.outputs.done != 'true'
+    uses: ./.github/workflows/build-stage.yml
+    with:
+      stage: 12
+      official: ${{ needs.setup.outputs.official == 'true' }}
+      version: ${{ needs.setup.outputs.version }}
+      state_prefix: ${{ needs.setup.outputs.state_prefix }}
+      apk_artifact: ${{ needs.setup.outputs.apk_artifact }}
+      prev_artifact: ${{ needs.stage11.outputs.state_artifact }}
+  result:
+    needs: [stage1, stage2, stage3, stage4, stage5, stage6, stage7, stage8, stage9, stage10, stage11, stage12]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Result
+        run: |
+          for d in "${{ needs.stage1.outputs.done }}" "${{ needs.stage2.outputs.done }}" "${{ needs.stage3.outputs.done }}" "${{ needs.stage4.outputs.done }}" "${{ needs.stage5.outputs.done }}" "${{ needs.stage6.outputs.done }}" "${{ needs.stage7.outputs.done }}" "${{ needs.stage8.outputs.done }}" "${{ needs.stage9.outputs.done }}" "${{ needs.stage10.outputs.done }}" "${{ needs.stage11.outputs.done }}" "${{ needs.stage12.outputs.done }}"; do
+            [[ "$d" == true ]] && { echo "APK built."; exit 0; }
+          done
+          echo "::error::no stage finished the build; see the failed stage, or start the workflow again to continue (resume: latest)."
+          exit 1

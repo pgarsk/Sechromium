@@ -1,0 +1,145 @@
+Sechromium built-in ad blocker, part 2: bundle the filter lists into the browser.
+
+The ruleset (EasyList, EasyPrivacy, uBlock filters and others, converted to
+the unindexed subresource filter format by scripts/build-filterlists.sh) is
+compiled into resources.pak as IDR_SECHROMIUM_ADBLOCK_RULESET
+(brotli-compressed), together with its content version
+(IDR_SECHROMIUM_ADBLOCK_RULESET_VERSION). At browser start-up the
+RulesetService is handed the bundled ruleset; it is indexed in the background
+only when the content version changes (i.e. once per browser update) and
+stored under <user data>/Subresource Filter/Indexed Rules/. An empty version
+file disables this, leaving the filter with no rules.
+Also adds the GN target
+components/subresource_filter/tools:ruleset_converter_host, which builds the
+ruleset_converter tool for the build machine from the Android out dir.
+scripts/build-filterlists.sh must have written
+chrome/browser/resources/sechromium_adblock/unindexed_ruleset.pb and
+chrome/browser/resources/sechromium_adblock/ruleset_version.txt before the
+browser is built.
+
+diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
+index 2eb835e..4ee4661 100644
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -31,6 +31,7 @@
+ #include "base/path_service.h"
+ #include "base/run_loop.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/synchronization/waitable_event.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -102,6 +103,7 @@
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/url_constants.h"
+ #include "chrome/grit/branded_strings.h"
++#include "chrome/grit/browser_resources.h"
+ #include "chrome/installer/util/google_update_settings.h"
+ #include "components/application_locale_storage/application_locale_storage.h"
+ #include "components/breadcrumbs/core/application_breadcrumbs_logger.h"
+@@ -134,6 +136,7 @@
+ #include "components/signin/core/browser/active_primary_accounts_metrics_recorder.h"
+ #include "components/subresource_filter/content/browser/ruleset_service.h"
+ #include "components/subresource_filter/content/browser/safe_browsing_ruleset_publisher.h"
++#include "components/subresource_filter/core/browser/ruleset_version.h"
+ #include "components/subresource_filter/core/browser/subresource_filter_features.h"
+ #include "components/subresource_filter/core/common/constants.h"
+ #include "components/supervised_user/core/browser/device_parental_controls.h"
+@@ -163,6 +166,7 @@
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+ #include "ui/base/idle/idle.h"
+ #include "ui/base/l10n/l10n_util.h"
++#include "ui/base/resource/resource_bundle.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/base/unowned_user_data/unowned_user_data_host.h"
+ #include "ui/webui/buildflags.h"
+@@ -1885,6 +1889,29 @@ void BrowserProcessImpl::CreateSafeBrowsingService() {
+ }
+ #endif
+ 
++namespace {
++
++// Sechromium: returns the content version of the ad blocking ruleset bundled
++// into the browser resources by scripts/build-filterlists.sh, or an empty
++// string if no (valid) ruleset was bundled. RulesetService uses the content
++// version as a directory name and only re-indexes the bundled ruleset when the
++// version changes.
++std::string GetBundledAdBlockRulesetVersion() {
++  const std::string raw_version =
++      ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(
++          IDR_SECHROMIUM_ADBLOCK_RULESET_VERSION);
++  std::string version(base::TrimWhitespaceASCII(raw_version, base::TRIM_ALL));
++  constexpr std::string_view kAllowedVersionChars =
++      "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-";
++  if (version.empty() || version.size() > 64u || version[0] == '.' ||
++      !base::ContainsOnlyChars(version, kAllowedVersionChars)) {
++    return std::string();
++  }
++  return version;
++}
++
++}  // namespace
++
+ void BrowserProcessImpl::CreateSubresourceFilterRulesetService() {
+   CHECK(!subresource_filter_ruleset_service_, base::NotFatalUntil::M162);
+   created_subresource_filter_ruleset_service_ = true;
+@@ -1902,6 +1929,20 @@ void BrowserProcessImpl::CreateSubresourceFilterRulesetService() {
+           subresource_filter::kSafeBrowsingRulesetConfig, local_state(),
+           user_data_dir,
+           subresource_filter::SafeBrowsingRulesetPublisher::Factory());
++
++  // Sechromium: feed the built-in ad blocker with the bundled ruleset (instead
++  // of the component updater, see RegisterSubresourceFilterComponent()). This
++  // is a no-op if this version is already indexed; otherwise indexing is
++  // deferred until after start-up and done on a background thread.
++  if (subresource_filter::IsSechromiumAdBlockEnabled()) {
++    subresource_filter::UnindexedRulesetInfo ruleset_info;
++    ruleset_info.content_version = GetBundledAdBlockRulesetVersion();
++    if (!ruleset_info.content_version.empty()) {
++      ruleset_info.resource_id = IDR_SECHROMIUM_ADBLOCK_RULESET;
++      subresource_filter_ruleset_service_
++          ->IndexAndStoreAndPublishRulesetIfNeeded(ruleset_info);
++    }
++  }
+ }
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+diff --git a/chrome/browser/browser_resources.grd b/chrome/browser/browser_resources.grd
+index e8b4901..1380643 100644
+--- a/chrome/browser/browser_resources.grd
++++ b/chrome/browser/browser_resources.grd
+@@ -193,6 +193,11 @@
+         <include name="IDR_PDF_MANIFEST" file="resources\pdf\manifest.json" type="BINDATA" />
+       </if>
+       <include name="IDR_WEBSTORE_MANIFEST" file="resources\webstore_app\manifest.json" type="BINDATA" />
++      <!-- Sechromium: ruleset of the built-in ad blocker (unindexed subresource
++           filter format) and its content version. Both files are generated by
++           scripts/build-filterlists.sh; see patches/sechromium/adblock. -->
++      <include name="IDR_SECHROMIUM_ADBLOCK_RULESET" file="resources/sechromium_adblock/unindexed_ruleset.pb" type="BINDATA" compress="brotli" />
++      <include name="IDR_SECHROMIUM_ADBLOCK_RULESET_VERSION" file="resources/sechromium_adblock/ruleset_version.txt" type="BINDATA" />
+       <if expr="is_chromeos">
+         <include name="IDR_CHROME_URLS_DISABLED_PAGE_HTML" file="resources\chromeos\chrome_urls_disabled_page\app.html" type="BINDATA" />
+         <include name="IDR_ECHO_MANIFEST" file="resources\chromeos\echo\manifest.json" type="BINDATA" />
+diff --git a/components/subresource_filter/tools/BUILD.gn b/components/subresource_filter/tools/BUILD.gn
+index 840895d..73ab7ff 100644
+--- a/components/subresource_filter/tools/BUILD.gn
++++ b/components/subresource_filter/tools/BUILD.gn
+@@ -73,6 +73,18 @@ if (use_blink) {
+     ]
+   }
+ 
++  # Sechromium: builds the converter with the host toolchain so that it can be
++  # run on the build machine from a cross-compiling (e.g. Android) out dir:
++  #   autoninja -C out/Default \
++  #       components/subresource_filter/tools:ruleset_converter_host
++  # The binary ends up in out/Default/<host toolchain>/ruleset_converter, i.e.
++  # out/Default/clang_x64/ruleset_converter on an x86-64 Linux build machine.
++  # Used by scripts/build-filterlists.sh to generate the bundled ad blocker
++  # ruleset (see chrome/browser/resources/sechromium_adblock/).
++  group("ruleset_converter_host") {
++    deps = [ ":ruleset_converter($host_toolchain)" ]
++  }
++
+   group("subresource_filter_tools") {
+     # Production code should not depend on this.
+     testonly = true

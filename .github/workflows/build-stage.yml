@@ -1,0 +1,156 @@
+name: Build stage
+
+# One stage of the chained build (see build.yml). On GitHub-hosted runners a
+# job may run at most 6 h, a Chromium build takes much longer: each stage
+# restores the build directory of the previous stage, builds until shortly
+# before the time limit and saves the build directory as an artifact.
+# Artifacts of this repository are public: never put secrets into a stage.
+on:
+  workflow_call:
+    inputs:
+      stage: { type: number, required: true }
+      official: { type: boolean, default: false }
+      version: { type: string, required: true }
+      state_prefix: { type: string, required: true }
+      apk_artifact: { type: string, required: true }
+      prev_artifact: { type: string, default: '' }
+      prev_run_id: { type: string, default: '' }
+    outputs:
+      done:
+        value: ${{ jobs.build.outputs.done }}
+      state_artifact:
+        value: ${{ jobs.build.outputs.state_artifact }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: Stage ${{ inputs.stage }}
+    runs-on: ${{ fromJSON(vars.SECHROMIUM_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 358
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+      state_artifact: ${{ steps.state.outputs.name }}
+    env:
+      # Minutes this stage may use in total (the GitHub-hosted limit is 360).
+      STAGE_MINUTES: ${{ vars.SECHROMIUM_STAGE_MINUTES || '350' }}
+      # Reserved at the end for packing and uploading the build directory.
+      SAVE_MINUTES: '40'
+      SECHROMIUM_VERSION: ${{ inputs.version }}
+      OUT_NAME: ${{ inputs.official && 'Official' || 'Default' }}
+    steps:
+      - name: Start
+        run: |
+          echo "JOB_START=$(date +%s)" >>"$GITHUB_ENV"
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]] && echo "HOSTED=true" >>"$GITHUB_ENV" || true
+
+      - uses: actions/checkout@v5
+
+      - name: Free disk space
+        if: env.HOSTED == 'true'
+        run: scripts/ci-stage.sh free-disk
+
+      - name: Disk layout
+        if: env.HOSTED == 'true'
+        run: scripts/ci-stage.sh layout
+
+      - name: Work dir (self-hosted)
+        if: env.HOSTED != 'true'
+        env:
+          VAR_WORK_DIR: ${{ vars.SECHROMIUM_WORK_DIR }}
+        run: echo "WORK_DIR=${VAR_WORK_DIR:-$GITHUB_WORKSPACE/../sechromium-work}" >>"$GITHUB_ENV"
+
+      - name: Download build directory of the previous stage
+        if: env.HOSTED == 'true' && inputs.prev_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.prev_artifact }}
+          path: ${{ env.STATE_DIR }}
+          run-id: ${{ inputs.prev_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Restore build directory
+        if: env.HOSTED == 'true' && inputs.prev_artifact != ''
+        run: scripts/ci-stage.sh restore "$STATE_DIR"
+
+      - name: Fetch sources
+        env:
+          INSTALL_BUILD_DEPS: ${{ env.HOSTED == 'true' && '1' || vars.SECHROMIUM_INSTALL_BUILD_DEPS || '0' }}
+        run: scripts/fetch-source.sh
+
+      - name: Apply patches
+        run: scripts/apply-patches.sh
+
+      - name: Prepare build directory
+        run: |
+          echo "OUT_DIR=$WORK_DIR/chromium/src/out/$OUT_NAME" >>"$GITHUB_ENV"
+          if [[ "$HOSTED" == true ]]; then
+            OUT_DIR="$WORK_DIR/chromium/src/out/$OUT_NAME" scripts/ci-stage.sh mount-out
+            scripts/ci-stage.sh normalize
+          fi
+
+      - name: Build
+        id: build
+        env:
+          OFFICIAL: ${{ inputs.official }}
+        run: |
+          if [[ "$OFFICIAL" != true ]]; then
+            # No LTO and no debug info (fits a standard runner). DCHECKs are
+            # on by default in non-official builds and would crash on
+            # devices, so they are turned off explicitly.
+            export EXTRA_GN_ARGS='is_official_build = false
+          dcheck_always_on = false
+          symbol_level = 0
+          blink_symbol_level = 0
+          v8_symbol_level = 0'
+          fi
+          if [[ "$HOSTED" == true ]]; then
+            # ninja stops at this time (measured when it starts, after gn gen).
+            export NINJA_DEADLINE=$(( JOB_START + STAGE_MINUTES * 60 - SAVE_MINUTES * 60 ))
+          fi
+          status=0
+          scripts/build.sh || status=$?
+          echo "status=$status" >>"$GITHUB_OUTPUT"
+          if [[ "$status" == 0 ]]; then echo "done=true" >>"$GITHUB_OUTPUT"; else echo "done=false" >>"$GITHUB_OUTPUT"; fi
+
+      - name: Upload APK
+        if: steps.build.outputs.done == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.apk_artifact }}
+          path: ${{ env.WORK_DIR }}/dist/Sechromium-${{ inputs.version }}-arm64.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # Saved also after a compile error: a fixed run resumes from here.
+      - name: Save build directory
+        if: always() && env.HOSTED == 'true' && steps.build.outcome == 'success'
+        run: scripts/ci-stage.sh save
+
+      - name: Name of the saved state
+        id: state
+        if: always() && env.HOSTED == 'true' && steps.build.outcome == 'success'
+        run: echo "name=${{ inputs.state_prefix }}-${{ inputs.stage }}" >>"$GITHUB_OUTPUT"
+
+      - name: Upload build directory
+        if: always() && steps.state.outputs.name != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.state.outputs.name }}
+          path: ${{ env.STATE_DIR }}/state.tar.zst.part-*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Result
+        if: always() && steps.build.outcome == 'success'
+        env:
+          STATUS: ${{ steps.build.outputs.status }}
+        run: |
+          case "$STATUS" in
+            0) echo "Build finished." ;;
+            3) echo "Time limit reached; the next stage continues." ;;
+            *) echo "::error::build failed (exit $STATUS); see the log above. A re-run after the fix resumes from this stage's build directory."; exit 1 ;;
+          esac

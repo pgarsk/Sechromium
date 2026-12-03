@@ -1,0 +1,108 @@
+name: Release
+
+# Builds the APK when a release tag (v*) is pushed, signs it with the
+# release key and attaches it to the GitHub release of the tag.
+#
+# The build runs in build.yml (chained stages on standard runners, or a
+# self-hosted runner via SECHROMIUM_RUNNER). The release key is only used in
+# the "publish" job below, never in a build stage: build artifacts of a
+# public repository are downloadable by anyone.
+#
+# Repository variables (Settings > Secrets and variables > Actions):
+#   SECHROMIUM_RELEASE_OFFICIAL  "true" for an official (ThinLTO) build;
+#                                needs a big self-hosted runner. Default:
+#                                optimized non-official build.
+#   SECHROMIUM_CERT_SHA256       expected SHA-256 of the signing certificate
+#   SECHROMIUM_RUNNER            JSON runner labels for the build stages,
+#                                default "ubuntu-latest"
+# Secrets:
+#   SECHROMIUM_KEYSTORE_BASE64   release keystore (base64)
+#   SECHROMIUM_KEYSTORE_PASSWORD keystore password
+#   SECHROMIUM_KEY_PASSWORD      key password (optional; default: keystore password)
+#   SECHROMIUM_KEY_ALIAS         key alias in the keystore
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check signing secrets
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          KEYSTORE_BASE64: ${{ secrets.SECHROMIUM_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SECHROMIUM_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SECHROMIUM_KEY_ALIAS }}
+        run: |
+          missing=0
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS; do
+            if [[ -z "${!v}" ]]; then echo "::error::secret SECHROMIUM_$v is not set"; missing=1; fi
+          done
+          exit "$missing"
+
+  build:
+    needs: check
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/build.yml
+    with:
+      official: ${{ vars.SECHROMIUM_RELEASE_OFFICIAL == 'true' }}
+      version: ${{ github.ref_name }}
+      resume: latest
+
+  publish:
+    name: Sign and publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.apk_artifact }}
+          path: unsigned
+
+      - name: Sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SECHROMIUM_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SECHROMIUM_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.SECHROMIUM_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SECHROMIUM_KEY_ALIAS }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          export KEYSTORE="$RUNNER_TEMP/release.keystore"
+          ( umask 077 && base64 -d <<<"$KEYSTORE_BASE64" >"$KEYSTORE" )
+          mkdir -p dist
+          scripts/sign-apk.sh unsigned/Sechromium-"$TAG"-arm64.apk dist/Sechromium-"$TAG"-arm64.apk
+          rm -f "$KEYSTORE"
+
+      - name: Verify signature
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.SECHROMIUM_CERT_SHA256 }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          scripts/verify-apk.sh dist/Sechromium-"$TAG"-arm64.apk
+          (cd dist && sha256sum Sechromium-"$TAG"-arm64.apk >SHA256SUMS)
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "Sechromium $TAG" \
+              --notes "Android arm64 APK. Verify with SHA256SUMS. Install: allow installing from unknown sources, then open the APK."
+          fi

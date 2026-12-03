@@ -1,0 +1,316 @@
+Sechromium built-in ad blocker, part 1: activate the subresource filter on all sites.
+
+Adds the feature SechromiumAdBlock (enabled by default) and a new subresource
+filter preset configuration "sechromium_liverun_on_all_sites"
+(ActivationLevel::kEnabled, ActivationScope::ALL_SITES, priority 2000, above
+the ad tagging dry run). The Safe Browsing page activation throttle is now
+also created without a Safe Browsing database (safe_browsing_mode=0); its URL
+checks then complete immediately with no list match, so only ALL_SITES
+configurations activate. The per-site ADS content setting ("Ads" in Site
+settings) remains the per-site switch: ALLOW turns the blocker off for that
+site, and setting the category default to ALLOW turns it off everywhere.
+The "Intrusive ads blocked" message, the Better Ads console messages and the
+per-site activation metadata (a list of visited sites) are suppressed, and
+every http(s) site is reported as activated so that the Ads switch is always
+offered. Google's ruleset component is no longer registered; the ruleset is
+bundled into the browser instead (part 2).
+
+diff --git a/chrome/browser/component_updater/subresource_filter_component_installer.cc b/chrome/browser/component_updater/subresource_filter_component_installer.cc
+index 715225a..091f82b 100644
+--- a/chrome/browser/component_updater/subresource_filter_component_installer.cc
++++ b/chrome/browser/component_updater/subresource_filter_component_installer.cc
+@@ -152,6 +152,14 @@ void RegisterSubresourceFilterComponent(ComponentUpdateService* cus) {
+     return;
+   }
+ 
++  // Sechromium: the built-in ad blocker publishes the ruleset bundled into the
++  // browser resources (see BrowserProcessImpl). Never fetch Google's ruleset,
++  // which would otherwise replace the bundled one (and vice versa on every
++  // start-up, as their content versions differ).
++  if (subresource_filter::IsSechromiumAdBlockEnabled()) {
++    return;
++  }
++
+   auto installer = base::MakeRefCounted<ComponentInstaller>(
+       std::make_unique<SubresourceFilterComponentInstallerPolicy>());
+   installer->Register(cus, base::OnceClosure());
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+index 8395752..e476cc0 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+@@ -582,7 +582,12 @@ void ContentSubresourceFilterThrottleManager::
+   CHECK(!navigation_handle.IsSameDocument());
+   CHECK(!ShouldInheritActivation(navigation_handle.GetURL()));
+ 
+-  if (IsInSubresourceFilterRoot(&navigation_handle) && database_manager_) {
++  // Sechromium: the page activation throttle is also needed without a Safe
++  // Browsing database when the built-in ad blocker is enabled; it then
++  // activates every page through the ActivationScope::ALL_SITES configuration
++  // (and still lets ProfileInteractionManager apply the per-site ADS setting).
++  if (IsInSubresourceFilterRoot(&navigation_handle) &&
++      (database_manager_ || IsSechromiumAdBlockEnabled())) {
+     registry.AddThrottle(std::make_unique<SafeBrowsingPageActivationThrottle>(
+         registry, profile_interaction_manager_.get(), database_manager_));
+   }
+diff --git a/components/subresource_filter/content/browser/profile_interaction_manager.cc b/components/subresource_filter/content/browser/profile_interaction_manager.cc
+index 63e1b6c..147f294 100644
+--- a/components/subresource_filter/content/browser/profile_interaction_manager.cc
++++ b/components/subresource_filter/content/browser/profile_interaction_manager.cc
+@@ -15,6 +15,7 @@
+ #include "components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h"
+ #include "components/subresource_filter/content/browser/subresource_filter_profile_context.h"
+ #include "components/subresource_filter/content/browser/utils.h"
++#include "components/subresource_filter/core/browser/subresource_filter_features.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/page.h"
+@@ -110,7 +111,12 @@ mojom::ActivationLevel ProfileInteractionManager::OnPageActivationComputed(
+   }
+ 
+   const GURL& url(navigation_handle->GetURL());
+-  if (url.SchemeIsHTTPOrHTTPS()) {
++  // Sechromium: with the built-in ad blocker every site is activated, so do
++  // not persist per-site activation metadata (it would amount to a list of
++  // visited sites in the profile). The UI treats every site as activated
++  // instead, see
++  // SubresourceFilterContentSettingsManager::GetSiteActivationFromMetadata().
++  if (url.SchemeIsHTTPOrHTTPS() && !IsSechromiumAdBlockEnabled()) {
+     profile_context_->settings_manager()->SetSiteMetadataBasedOnActivation(
+         url, effective_activation_level == mojom::ActivationLevel::kEnabled,
+         SubresourceFilterContentSettingsManager::ActivationSource::
+@@ -134,6 +140,22 @@ void ProfileInteractionManager::MaybeShowNotification() {
+   CHECK(page_);
+   CHECK(page_->IsPrimary());
+ 
++  // Sechromium: the built-in ad blocker blocks on almost every page, so never
++  // show the "Intrusive ads blocked" message and do not record per-site UI
++  // metadata. Only mark ADS as blocked for the page, so that Page Info can
++  // reflect it. Per-site exceptions are managed in Site settings.
++  if (IsSechromiumAdBlockEnabled()) {
++    content_settings::PageSpecificContentSettings* page_content_settings =
++        content_settings::PageSpecificContentSettings::GetForFrame(
++            &page_->GetMainDocument());
++    if (page_content_settings) {
++      page_content_settings->OnContentBlocked(ContentSettingsType::ADS);
++    }
++    ContentSubresourceFilterThrottleManager::LogAction(
++        SubresourceFilterAction::kUISuppressed);
++    return;
++  }
++
+   const GURL& top_level_url = page_->GetMainDocument().GetLastCommittedURL();
+   if (profile_context_->settings_manager()->ShouldShowUIForSite(
+           top_level_url)) {
+diff --git a/components/subresource_filter/content/browser/safe_browsing_page_activation_throttle.cc b/components/subresource_filter/content/browser/safe_browsing_page_activation_throttle.cc
+index e8fd814..2640326 100644
+--- a/components/subresource_filter/content/browser/safe_browsing_page_activation_throttle.cc
++++ b/components/subresource_filter/content/browser/safe_browsing_page_activation_throttle.cc
+@@ -91,10 +91,17 @@ SafeBrowsingPageActivationThrottle::SafeBrowsingPageActivationThrottle(
+     : NavigationThrottle(registry),
+       database_client_(nullptr),
+       delegate_(delegate) {
+-  database_client_.reset(new SubresourceFilterSafeBrowsingClient(
+-      std::move(database_manager), this,
+-      base::SingleThreadTaskRunner::GetCurrentDefault(),
+-      delegate_ ? delegate_->GetV5GetHashProtocolManager() : nullptr));
++  // Sechromium: `database_manager` is null when Safe Browsing is not available
++  // (safe_browsing_mode=0). The throttle is then only created for the built-in
++  // ad blocker, and every URL check completes synchronously with no match (see
++  // CheckCurrentUrl()), so that only ActivationScope::ALL_SITES configurations
++  // can activate.
++  if (database_manager) {
++    database_client_.reset(new SubresourceFilterSafeBrowsingClient(
++        std::move(database_manager), this,
++        base::SingleThreadTaskRunner::GetCurrentDefault(),
++        delegate_ ? delegate_->GetV5GetHashProtocolManager() : nullptr));
++  }
+ 
+   CHECK(IsInSubresourceFilterRoot(&registry.GetNavigationHandle()));
+   CheckCurrentUrl();
+@@ -165,9 +172,18 @@ SafeBrowsingPageActivationThrottle::ConfigResult::ConfigResult(
+ SafeBrowsingPageActivationThrottle::ConfigResult::~ConfigResult() = default;
+ 
+ void SafeBrowsingPageActivationThrottle::CheckCurrentUrl() {
+-  CHECK(database_client_);
+   check_results_.emplace_back();
+   size_t id = check_results_.size() - 1;
++  if (!database_client_) {
++    // No Safe Browsing database: record a finished check that matched no
++    // list (threat type SAFE, empty match metadata).
++    SubresourceFilterSafeBrowsingClient::CheckResult& result =
++        check_results_.back();
++    result.request_id = id;
++    result.start_time = base::TimeTicks::Now();
++    result.finished = true;
++    return;
++  }
+   database_client_->CheckUrl(navigation_handle()->GetURL(), id,
+                              base::TimeTicks::Now());
+ }
+@@ -200,8 +216,12 @@ void SafeBrowsingPageActivationThrottle::NotifyResult() {
+   mojom::SubresourceFilterDisabledReason disabled_reason =
+       mojom::SubresourceFilterDisabledReason::kUnknown;
+ 
++  // Sechromium: Better Ads "warning mode" must not switch off the all-sites
++  // ad blocker.
+   if (selection.warning &&
+-      activation_level == mojom::ActivationLevel::kEnabled) {
++      activation_level == mojom::ActivationLevel::kEnabled &&
++      selection.config.activation_conditions.activation_scope !=
++          ActivationScope::ALL_SITES) {
+     NavigationConsoleLogger::LogMessageOnCommit(
+         navigation_handle(), blink::mojom::ConsoleMessageLevel::kWarning,
+         kActivationWarningConsoleMessage);
+diff --git a/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc b/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc
+index 436bc65..01385ff 100644
+--- a/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc
++++ b/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc
+@@ -21,6 +21,7 @@
+ #include "components/content_settings/core/common/content_settings_types.h"
+ #include "components/content_settings/core/common/content_settings_utils.h"
+ #include "components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h"
++#include "components/subresource_filter/core/browser/subresource_filter_features.h"
+ #include "url/gurl.h"
+ 
+ namespace subresource_filter {
+@@ -248,6 +249,14 @@ bool SubresourceFilterContentSettingsManager::ShouldDeleteDataWithNoActivation(
+ 
+ bool SubresourceFilterContentSettingsManager::GetSiteActivationFromMetadata(
+     const GURL& url) {
++  // Sechromium: the built-in ad blocker activates the filter on every http(s)
++  // site and no per-site metadata is stored for it. Report every such site as
++  // activated so that Page Info and Site settings offer the per-site ADS
++  // (allow/block ads) switch everywhere.
++  if (IsSechromiumAdBlockEnabled() && url.SchemeIsHTTPOrHTTPS()) {
++    return true;
++  }
++
+   std::optional<base::DictValue> dict = GetSiteMetadata(url);
+ 
+   // If there is no dict, this is metadata V1, absence of metadata
+diff --git a/components/subresource_filter/core/browser/subresource_filter_features.cc b/components/subresource_filter/core/browser/subresource_filter_features.cc
+index 888b654..1ef509f 100644
+--- a/components/subresource_filter/core/browser/subresource_filter_features.cc
++++ b/components/subresource_filter/core/browser/subresource_filter_features.cc
+@@ -129,7 +129,10 @@ std::vector<Configuration> FillEnabledPresetConfigurations(
+       {kPresetPerformanceTestingDryRunOnAllSites, ad_tagging_enabled,
+        &Configuration::MakePresetForPerformanceTestingDryRunOnAllSites},
+       {kPresetLiveRunForBetterAds, true,
+-       &Configuration::MakePresetForLiveRunForBetterAds}};
++       &Configuration::MakePresetForLiveRunForBetterAds},
++      {kPresetLiveRunOnAllSites,
++       base::FeatureList::IsEnabled(kSechromiumAdBlock),
++       &Configuration::MakePresetForLiveRunOnAllSites}};
+ 
+   CommaSeparatedStrings enabled_presets(
+       TakeVariationParamOrReturnEmpty(params, kEnablePresetsParameterName));
+@@ -245,6 +248,8 @@ BASE_FEATURE(kFilterAdsOnAbusiveSites, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ BASE_FEATURE(kAdsInterventionsEnforced, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
++BASE_FEATURE(kSechromiumAdBlock, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ const base::FeatureParam<base::TimeDelta> kAdsInterventionDuration = {
+     &kAdsInterventionsEnforced, "kAdsInterventionDuration", base::Days(3)};
+ 
+@@ -276,6 +281,7 @@ const char kPresetPerformanceTestingDryRunOnAllSites[] =
+     "performance_testing_dryrun_on_all_sites";
+ const char kPresetLiveRunForBetterAds[] =
+     "liverun_on_better_ads_violating_sites";
++const char kPresetLiveRunOnAllSites[] = "sechromium_liverun_on_all_sites";
+ 
+ // Configuration --------------------------------------------------------------
+ 
+@@ -306,6 +312,16 @@ Configuration Configuration::MakePresetForLiveRunForBetterAds() {
+   return config;
+ }
+ 
++// static
++Configuration Configuration::MakePresetForLiveRunOnAllSites() {
++  Configuration config(mojom::ActivationLevel::kEnabled,
++                       ActivationScope::ALL_SITES);
++  // Must outrank every other preset, in particular the ad tagging dry run on
++  // all sites (priority 500), which would otherwise win and only tag ads.
++  config.activation_conditions.priority = 2000;
++  return config;
++}
++
+ Configuration::Configuration() = default;
+ Configuration::Configuration(mojom::ActivationLevel activation_level,
+                              ActivationScope activation_scope,
+@@ -381,8 +397,14 @@ mojom::ActivationState Configuration::GetActivationState(
+   // This bit keeps track of BAS enforcement-style logging, not warning logging.
+   // TODO(csharrison): Consider removing it since it can be computed directly
+   // from the mojom::ActivationLevel.
++  //
++  // Sechromium: do not emit the Better Ads console messages ("Chrome is
++  // blocking ads on this site because this site tends to show ads that
++  // interrupt...") for the all-sites ad blocker; they would be misleading and
++  // add per-request overhead.
+   state.enable_logging =
+-      effective_activation_level == mojom::ActivationLevel::kEnabled;
++      effective_activation_level == mojom::ActivationLevel::kEnabled &&
++      activation_conditions.activation_scope != ActivationScope::ALL_SITES;
+   return state;
+ }
+ 
+@@ -417,6 +439,11 @@ bool HasEnabledConfiguration(const Configuration& config) {
+       GetEnabledConfigurations()->configs_by_decreasing_priority(), config);
+ }
+ 
++bool IsSechromiumAdBlockEnabled() {
++  return base::FeatureList::IsEnabled(kSafeBrowsingSubresourceFilter) &&
++         base::FeatureList::IsEnabled(kSechromiumAdBlock);
++}
++
+ namespace testing {
+ 
+ scoped_refptr<ConfigurationList> GetAndSetActivateConfigurations(
+diff --git a/components/subresource_filter/core/browser/subresource_filter_features.h b/components/subresource_filter/core/browser/subresource_filter_features.h
+index f1935c1..ee8482f 100644
+--- a/components/subresource_filter/core/browser/subresource_filter_features.h
++++ b/components/subresource_filter/core/browser/subresource_filter_features.h
+@@ -125,6 +125,9 @@ struct Configuration {
+   static Configuration MakePresetForLiveRunOnPhishingSites();
+   static Configuration MakePresetForPerformanceTestingDryRunOnAllSites();
+   static Configuration MakePresetForLiveRunForBetterAds();
++  // Sechromium: enabled activation on every http(s) page load, independent of
++  // Safe Browsing. Used by the built-in ad blocker (see kSechromiumAdBlock).
++  static Configuration MakePresetForLiveRunOnAllSites();
+ 
+   ActivationConditions activation_conditions;
+   ActivationOptions activation_options;
+@@ -171,6 +174,12 @@ scoped_refptr<ConfigurationList> GetEnabledConfigurations();
+ 
+ bool HasEnabledConfiguration(const Configuration& config);
+ 
++// Sechromium: returns true if the built-in ad blocker is enabled, i.e. if both
++// kSafeBrowsingSubresourceFilter and kSechromiumAdBlock are enabled. In that
++// mode the subresource filter is activated on all sites with the bundled
++// filter lists, and ContentSettingsType::ADS acts as the per-site allowlist.
++bool IsSechromiumAdBlockEnabled();
++
+ namespace testing {
+ 
+ // Returns the currently cached enabled ConfigurationList, if any, and replaces
+@@ -191,6 +200,12 @@ BASE_DECLARE_FEATURE(kFilterAdsOnAbusiveSites);
+ // Enables the blocking of ads on sites that have ads violations.
+ BASE_DECLARE_FEATURE(kAdsInterventionsEnforced);
+ 
++// Sechromium: the built-in ad and tracker blocker. When enabled (together with
++// kSafeBrowsingSubresourceFilter), the subresource filter is activated on all
++// sites, does not depend on Safe Browsing, and uses the ruleset bundled into
++// the browser resources instead of the component-updater one.
++BASE_DECLARE_FEATURE(kSechromiumAdBlock);
++
+ // The maximum duration that an ads intervention is active for.
+ // TODO(crbug.com/40721691): This currently is the default delay.
+ // We should move to an approach where each intervention has a duration that is
+@@ -229,6 +244,7 @@ extern const char kDisablePresetsParameterName[];
+ extern const char kPresetLiveRunOnPhishingSites[];
+ extern const char kPresetPerformanceTestingDryRunOnAllSites[];
+ extern const char kPresetLiveRunForBetterAds[];
++extern const char kPresetLiveRunOnAllSites[];
+ 
+ }  // namespace subresource_filter
+ 

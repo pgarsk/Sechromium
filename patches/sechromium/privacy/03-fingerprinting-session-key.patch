@@ -1,0 +1,497 @@
+Sechromium privacy, part 3: per-session, per-site seed for deterministic
+fingerprinting noise ("farbling").
+
+The browser passes --fingerprinting-session-key=<hex SHA-256 of the
+BrowserContext's random per-instance UniqueId()> to every renderer
+(RenderProcessHostImpl::AppendRendererCommandLine), so the key changes on
+every browser restart, differs between the regular and incognito profiles
+and is identical in all renderers of one profile. Blink gets:
+- platform/fingerprinting/fingerprinting_noise.{h,cc}: seed derivation
+  SHA-256(session key || API domain || top-level site), idempotent pixel
+  noise (LSB of one colour channel forced to a seeded value in ~1/8 of the
+  opaque pixels, chosen by absolute pixel position), an inaudible audio gain
+  and a hardwareConcurrency value. Without the switch (tests,
+  single-process) a random per-process key is used.
+- core/execution_context/fingerprinting_seed.{h,cc}: FingerprintingSeedFor()
+  maps an ExecutionContext to its top-level site (storage key top-level site
+  for windows and iframes, top-level frame origin for dedicated workers, own
+  origin otherwise).
+Used by parts 4-7; on its own this patch changes no behaviour.
+
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index f5439f1..a5ad0d4 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -15,6 +15,7 @@
+ #include <memory>
+ #include <ranges>
+ #include <set>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -172,6 +173,7 @@
+ #include "content/public/common/result_codes.h"
+ #include "content/public/common/url_constants.h"
+ #include "content/public/common/zygote/zygote_buildflags.h"
++#include "crypto/hash.h"
+ #include "google_apis/gaia/gaia_config.h"
+ #include "google_apis/gaia/gaia_switches.h"
+ #include "gpu/command_buffer/client/gpu_switches.h"
+@@ -3847,6 +3849,19 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
+       GetContentClient()->browser()->GetApplicationLocale();
+   command_line->AppendSwitchASCII(switches::kLang, locale);
+ 
++  // Sechromium: pass a per-session key for Blink's deterministic, per-site
++  // fingerprinting noise. It is derived from the BrowserContext's random
++  // per-instance id, so it changes on every browser restart and differs
++  // between the regular and the incognito profile, while all renderers of one
++  // profile agree on it (same site => same noise within a session).
++  const std::string fingerprinting_key_input =
++      base::StrCat({"sechromium-fingerprinting-session-key:",
++                    GetBrowserContext()->UniqueId()});
++  command_line->AppendSwitchASCII(
++      blink::switches::kFingerprintingSessionKey,
++      base::HexEncode(
++          crypto::hash::Sha256(std::string_view(fingerprinting_key_input))));
++
+   // A non-empty RendererCmdPrefix implies that Zygote is disabled.
+   if (!base::CommandLine::ForCurrentProcess()
+            ->GetSwitchValueNative(switches::kRendererCmdPrefix)
+diff --git a/third_party/blink/common/switches.cc b/third_party/blink/common/switches.cc
+index 5cc943a..f26aec9 100644
+--- a/third_party/blink/common/switches.cc
++++ b/third_party/blink/common/switches.cc
+@@ -200,5 +200,10 @@ const char kRestrictBackgroundFetchFromServiceWorker[] =
+ // A switch passed to renderer processes hosting Top Chrome WebUI.
+ const char kTopChromeWebUI[] = "top-chrome-webui";
+ 
++// Sechromium: hex-encoded per-browser-session key passed by the browser to
++// renderer processes. Blink derives deterministic per-site fingerprinting
++// noise (canvas, WebGL, audio, hardwareConcurrency) from it.
++const char kFingerprintingSessionKey[] = "fingerprinting-session-key";
++
+ }  // namespace switches
+ }  // namespace blink
+diff --git a/third_party/blink/public/common/switches.h b/third_party/blink/public/common/switches.h
+index bea5f9b..400768b 100644
+--- a/third_party/blink/public/common/switches.h
++++ b/third_party/blink/public/common/switches.h
+@@ -70,6 +70,7 @@ BLINK_COMMON_EXPORT extern const char kXSLTEnabledPolicy[];
+ BLINK_COMMON_EXPORT extern const char
+     kRestrictBackgroundFetchFromServiceWorker[];
+ BLINK_COMMON_EXPORT extern const char kTopChromeWebUI[];
++BLINK_COMMON_EXPORT extern const char kFingerprintingSessionKey[];
+ }  // namespace switches
+ }  // namespace blink
+ 
+diff --git a/third_party/blink/renderer/core/execution_context/build.gni b/third_party/blink/renderer/core/execution_context/build.gni
+index 74d95b6..5f2523a 100644
+--- a/third_party/blink/renderer/core/execution_context/build.gni
++++ b/third_party/blink/renderer/core/execution_context/build.gni
+@@ -13,6 +13,8 @@ blink_core_sources_execution_context = [
+   "execution_context_lifecycle_observer.h",
+   "execution_context_lifecycle_state_observer.cc",
+   "execution_context_lifecycle_state_observer.h",
++  "fingerprinting_seed.cc",
++  "fingerprinting_seed.h",
+   "navigator_base.cc",
+   "navigator_base.h",
+   "remote_security_context.cc",
+diff --git a/third_party/blink/renderer/core/execution_context/fingerprinting_seed.cc b/third_party/blink/renderer/core/execution_context/fingerprinting_seed.cc
+new file mode 100644
+index 0000000..3fe1740
+--- /dev/null
++++ b/third_party/blink/renderer/core/execution_context/fingerprinting_seed.cc
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
++
++#include "base/memory/scoped_refptr.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/workers/worker_global_scope.h"
++#include "third_party/blink/renderer/platform/network/blink_schemeful_site.h"
++#include "third_party/blink/renderer/platform/storage/blink_storage_key.h"
++#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++namespace {
++
++String TopLevelSiteFor(const ExecutionContext* context) {
++  if (!context) {
++    return String();
++  }
++  if (const auto* window = DynamicTo<LocalDOMWindow>(context)) {
++    return window->GetStorageKey().GetTopLevelSite().Serialize();
++  }
++  const SecurityOrigin* origin = nullptr;
++  if (const auto* worker = DynamicTo<WorkerGlobalScope>(context)) {
++    origin = worker->top_level_frame_security_origin();
++  }
++  if (!origin) {
++    origin = context->GetSecurityOrigin();
++  }
++  if (!origin) {
++    return String();
++  }
++  return BlinkSchemefulSite(scoped_refptr<const SecurityOrigin>(origin))
++      .Serialize();
++}
++
++}  // namespace
++
++uint64_t FingerprintingSeedFor(const ExecutionContext* context,
++                               FingerprintingNoiseDomain domain) {
++  return FingerprintingNoise::SeedForSite(TopLevelSiteFor(context), domain);
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/execution_context/fingerprinting_seed.h b/third_party/blink/renderer/core/execution_context/fingerprinting_seed.h
+new file mode 100644
+index 0000000..848cb09
+--- /dev/null
++++ b/third_party/blink/renderer/core/execution_context/fingerprinting_seed.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_EXECUTION_CONTEXT_FINGERPRINTING_SEED_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_EXECUTION_CONTEXT_FINGERPRINTING_SEED_H_
++
++#include <stdint.h>
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h"
++
++namespace blink {
++
++class ExecutionContext;
++
++// Sechromium: returns the seed for deterministic fingerprinting noise in
++// `context` (see FingerprintingNoise). The seed depends on the browser
++// session, on `domain` and on the top-level site of `context`:
++//  - windows (including iframes): the top-level site of the storage key,
++//  - dedicated workers: the site of the top-level frame,
++//  - other workers and worklets: the site of their own origin.
++// `context` may be null, in which case an empty site string is used.
++CORE_EXPORT uint64_t FingerprintingSeedFor(const ExecutionContext* context,
++                                           FingerprintingNoiseDomain domain);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_EXECUTION_CONTEXT_FINGERPRINTING_SEED_H_
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+index c3b1661..5ab73af 100644
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -704,6 +704,8 @@ component("platform") {
+     "feature_context.h",
+     "file_metadata.cc",
+     "file_metadata.h",
++    "fingerprinting/fingerprinting_noise.cc",
++    "fingerprinting/fingerprinting_noise.h",
+     "fonts/alternate_font_family.h",
+     "fonts/bitmap_glyphs_block_list.cc",
+     "fonts/bitmap_glyphs_block_list.h",
+diff --git a/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.cc b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.cc
+new file mode 100644
+index 0000000..b159566
+--- /dev/null
++++ b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.cc
+@@ -0,0 +1,193 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h"
++
++#include <array>
++#include <cmath>
++#include <string>
++#include <string_view>
++
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/rand_util.h"
++#include "base/strings/string_number_conversions.h"
++#include "crypto/hash.h"
++#include "third_party/blink/public/common/switches.h"
++#include "third_party/skia/include/core/SkPixmap.h"
++#include "ui/gfx/skia_span_util.h"
++
++namespace blink {
++
++namespace {
++
++using SessionKey = std::array<uint8_t, crypto::hash::kSha256Size>;
++
++SessionKey ComputeSessionKey() {
++  SessionKey key = {};
++  const std::string hex_key =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          switches::kFingerprintingSessionKey);
++  if (!hex_key.empty() && base::HexStringToSpan(hex_key, key)) {
++    return key;
++  }
++  // No (valid) key from the browser, e.g. in unit tests or single-process
++  // mode: fall back to a random key for the lifetime of this process.
++  base::RandBytes(key);
++  return key;
++}
++
++const SessionKey& GetSessionKey() {
++  // Thread-safe initialization; `SessionKey` is trivially destructible.
++  static const SessionKey key = ComputeSessionKey();
++  return key;
++}
++
++// SplitMix64 finalizer: a fast, well-distributed 64-bit mixing function.
++uint64_t Mix64(uint64_t value) {
++  value ^= value >> 30;
++  value *= 0xbf58476d1ce4e5b9ULL;
++  value ^= value >> 27;
++  value *= 0x94d049bb133111ebULL;
++  value ^= value >> 31;
++  return value;
++}
++
++// Perturbs one row of 8-bit, 4-channel pixels whose first pixel is at (x, y)
++// in the source image. Channel 3 must be alpha; channels 0-2 colour (both RGBA
++// and BGRA qualify).
++void PerturbRow(uint64_t seed,
++                base::span<uint8_t> row,
++                uint32_t x,
++                uint32_t y,
++                bool all_opaque) {
++  const size_t width = row.size() / 4u;
++  const uint64_t row_key = seed ^ (static_cast<uint64_t>(y) << 32);
++  for (size_t i = 0; i < width; ++i) {
++    base::span<uint8_t> pixel = row.subspan(i * 4u, 4u);
++    if (!all_opaque && pixel[3] != 255) {
++      continue;
++    }
++    const uint32_t column = x + static_cast<uint32_t>(i);
++    const uint64_t hash = Mix64(row_key ^ column);
++    // Touch about one in eight pixels.
++    if (hash & 7u) {
++      continue;
++    }
++    // Force the least significant bit of one colour channel to a seeded value.
++    // Unlike XOR, this is idempotent: reading back data that was written with
++    // putImageData() cannot cancel the noise out.
++    uint8_t& channel = pixel[(hash >> 3) % 3u];
++    channel = static_cast<uint8_t>((channel & 0xfeu) | ((hash >> 5) & 1u));
++  }
++}
++
++}  // namespace
++
++// static
++uint64_t FingerprintingNoise::SeedForSite(const String& site,
++                                          FingerprintingNoiseDomain domain) {
++  crypto::hash::Hasher hasher(crypto::hash::kSha256);
++  hasher.Update(GetSessionKey());
++  const uint8_t domain_byte = static_cast<uint8_t>(domain);
++  hasher.Update(base::span_from_ref(domain_byte));
++  const std::string site_utf8 = site.Utf8();
++  hasher.Update(std::string_view(site_utf8));
++  std::array<uint8_t, crypto::hash::kSha256Size> digest;
++  hasher.Finish(digest);
++
++  uint64_t seed = 0;
++  for (size_t i = 0; i < sizeof(seed); ++i) {
++    seed = (seed << 8) | digest[i];
++  }
++  return seed;
++}
++
++// static
++void FingerprintingNoise::PerturbPixmap(uint64_t seed,
++                                        const SkPixmap& pixmap,
++                                        int origin_x,
++                                        int origin_y) {
++  const SkColorType color_type = pixmap.colorType();
++  if (color_type != kRGBA_8888_SkColorType &&
++      color_type != kBGRA_8888_SkColorType) {
++    return;
++  }
++  if (!pixmap.addr() || pixmap.width() <= 0 || pixmap.height() <= 0) {
++    return;
++  }
++  base::span<uint8_t> pixels = gfx::SkPixmapToWritableSpan(pixmap);
++  if (pixels.empty()) {
++    return;
++  }
++  const bool all_opaque = pixmap.alphaType() == kOpaque_SkAlphaType;
++  const size_t row_bytes = pixmap.rowBytes();
++  const size_t row_size = static_cast<size_t>(pixmap.width()) * 4u;
++  for (int y = 0; y < pixmap.height(); ++y) {
++    PerturbRow(
++        seed, pixels.subspan(static_cast<size_t>(y) * row_bytes, row_size),
++        static_cast<uint32_t>(origin_x),
++        static_cast<uint32_t>(origin_y) + static_cast<uint32_t>(y), all_opaque);
++  }
++}
++
++// static
++void FingerprintingNoise::PerturbRGBA8888(uint64_t seed,
++                                          base::span<uint8_t> pixels,
++                                          int width,
++                                          int height,
++                                          int origin_x,
++                                          int origin_y) {
++  if (width <= 0 || height <= 0) {
++    return;
++  }
++  const size_t row_size = static_cast<size_t>(width) * 4u;
++  if (pixels.size() / row_size < static_cast<size_t>(height)) {
++    return;
++  }
++  for (int y = 0; y < height; ++y) {
++    PerturbRow(seed,
++               pixels.subspan(static_cast<size_t>(y) * row_size, row_size),
++               static_cast<uint32_t>(origin_x),
++               static_cast<uint32_t>(origin_y) + static_cast<uint32_t>(y),
++               /*all_opaque=*/false);
++  }
++}
++
++// static
++float FingerprintingNoise::AudioGain(uint64_t seed) {
++  // Uniform in [0, 1).
++  const double unit =
++      static_cast<double>(Mix64(seed) >> 11) * (1.0 / 9007199254740992.0);
++  return static_cast<float>(1.0 - (0.00001 + unit * 0.00009));
++}
++
++// static
++void FingerprintingNoise::PerturbAudioSamples(uint64_t seed,
++                                              base::span<float> samples) {
++  const float gain = AudioGain(seed);
++  for (float& sample : samples) {
++    sample *= gain;
++  }
++}
++
++// static
++void FingerprintingNoise::PerturbAudioDecibels(uint64_t seed,
++                                               base::span<float> decibels) {
++  const float offset = 20.0f * std::log10(AudioGain(seed));
++  for (float& value : decibels) {
++    value += offset;
++  }
++}
++
++// static
++unsigned FingerprintingNoise::HardwareConcurrency(uint64_t seed,
++                                                  unsigned real_value) {
++  if (real_value <= 2u) {
++    return real_value;
++  }
++  return 2u + static_cast<unsigned>(Mix64(seed) % (real_value - 1u));
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h
+new file mode 100644
+index 0000000..cd3719f
+--- /dev/null
++++ b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_FINGERPRINTING_FINGERPRINTING_NOISE_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FINGERPRINTING_FINGERPRINTING_NOISE_H_
++
++#include <stdint.h>
++
++#include "base/containers/span.h"
++#include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++class SkPixmap;
++
++namespace blink {
++
++// Separates the noise streams of the different web APIs, so that the noise of
++// one API reveals nothing about the noise of another.
++enum class FingerprintingNoiseDomain : uint8_t {
++  kCanvas = 0,
++  kWebGL = 1,
++  kAudio = 2,
++  kHardwareConcurrency = 3,
++};
++
++// Sechromium: deterministic ("farbled") fingerprinting noise.
++//
++// All noise is derived from a seed that is a hash of
++//  - a per-browser-session key that the browser passes to every renderer with
++//    --fingerprinting-session-key (random per BrowserContext instance, so it
++//    changes when the browser restarts and differs for incognito), and
++//  - the top-level site of the calling context, and
++//  - the API domain.
++// Hence the same site sees stable values for the whole session (scripts cannot
++// average the noise away by repeated reads), while different sites and
++// different sessions see different values (no cross-site linking).
++//
++// Use FingerprintingSeedFor() in core/execution_context/fingerprinting_seed.h
++// to obtain a seed for an ExecutionContext.
++class PLATFORM_EXPORT FingerprintingNoise {
++  STATIC_ONLY(FingerprintingNoise);
++
++ public:
++  // Returns the seed for `site` (a serialized BlinkSchemefulSite) and
++  // `domain`.
++  static uint64_t SeedForSite(const String& site,
++                              FingerprintingNoiseDomain domain);
++
++  // Sets the least significant bit of one colour channel to a seeded value in
++  // roughly one of eight fully opaque pixels (idempotent, so the noise cannot
++  // be cancelled by perturbing the same pixels twice). The choice only depends
++  // on the seed and the absolute pixel position (`origin_x` / `origin_y` give
++  // the position of the pixmap's top-left pixel in the source image), so
++  // reading the same pixels through different APIs or sub-rectangles gives
++  // consistent results. Only 8-bit RGBA/BGRA pixmaps are modified; other
++  // formats are left alone. Pixels with alpha < 255 are left alone because they
++  // would not survive (un)premultiplication.
++  static void PerturbPixmap(uint64_t seed,
++                            const SkPixmap& pixmap,
++                            int origin_x,
++                            int origin_y);
++
++  // Same as PerturbPixmap() for tightly packed 8-bit RGBA rows as returned by
++  // WebGL readPixels(). `pixels` must hold at least width * height * 4 bytes.
++  static void PerturbRGBA8888(uint64_t seed,
++                              base::span<uint8_t> pixels,
++                              int width,
++                              int height,
++                              int origin_x,
++                              int origin_y);
++
++  // Returns a gain in [0.9999, 0.99999]: inaudible (< 0.001 dB), but it
++  // changes every non-zero sample of an audio fingerprint.
++  static float AudioGain(uint64_t seed);
++
++  // Multiplies `samples` by AudioGain(seed).
++  static void PerturbAudioSamples(uint64_t seed, base::span<float> samples);
++
++  // Adds the AudioGain(seed) expressed in decibels to `decibels`.
++  static void PerturbAudioDecibels(uint64_t seed, base::span<float> decibels);
++
++  // Returns a value in [2, real_value] (or `real_value` if it is <= 2).
++  static unsigned HardwareConcurrency(uint64_t seed, unsigned real_value);
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_FINGERPRINTING_FINGERPRINTING_NOISE_H_

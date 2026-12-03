@@ -1,0 +1,1575 @@
+# Sechromium strict TLS (3/3): browser. Exceptions (30 days per server), interstitial, subresource message, chrome://flags entry, strings.
+
+diff --git a/chrome/app/generated_resources.grd b/chrome/app/generated_resources.grd
+index b9d0f60..f67baaa 100644
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -309,6 +309,7 @@ are declared in tools/grit/grit_args.gni.
+ 
+       <!-- Shortcut Input specific strings -->
+       <part file="shortcut_input_strings.grdp" />
++      <part file="sechromium_strings.grdp" />
+ 
+       <!-- Chrome-OS-specific strings -->
+       <if expr="is_chromeos">
+diff --git a/chrome/app/generated_resources.grd.gritdeps b/chrome/app/generated_resources.grd.gritdeps
+index c56cb13..d00a860 100644
+--- a/chrome/app/generated_resources.grd.gritdeps
++++ b/chrome/app/generated_resources.grd.gritdeps
+@@ -100,6 +100,7 @@ chrome/app/resources/generated_resources_zh-CN.xtb
+ chrome/app/resources/generated_resources_zh-HK.xtb
+ chrome/app/resources/generated_resources_zh-TW.xtb
+ chrome/app/resources/generated_resources_zu.xtb
++chrome/app/sechromium_strings.grdp
+ chrome/app/settings_search_tag_strings.grdp
+ chrome/app/settings_strings.grdp
+ chrome/app/shared_settings_strings.grdp
+diff --git a/chrome/app/resources/generated_resources_de.xtb b/chrome/app/resources/generated_resources_de.xtb
+index 3a1c3f1..5ddfaf1 100644
+--- a/chrome/app/resources/generated_resources_de.xtb
++++ b/chrome/app/resources/generated_resources_de.xtb
+@@ -10870,4 +10870,14 @@ Informationen dazu, welche Daten von Google erhoben werden und warum, findest du
+ <translation id="998347228911661591">Tabgruppen synchronisieren</translation>
+ <translation id="998747458861718449">Untersuchen</translation>
+ <translation id="998852291477823323">Die Aktion wurde aufgrund der konfigurierten Richtlinien nicht zugelassen.</translation>
++<translation id="1288370406553630648">nein (klassischer Schlüsselaustausch)</translation>
++<translation id="2742793372717236656">ja</translation>
++<translation id="3643108759307633900"><ph name="BEGIN_BOLD" /><ph name="SITE" /><ph name="END_BOLD" /> bietet nur <ph name="BEGIN_BOLD_PROTOCOL" /><ph name="PROTOCOL" /><ph name="END_BOLD_PROTOCOL" /> an. Standardmäßig ist nur TLS 1.3 mit ChaCha20-Poly1305 erlaubt. Post-Quanten-Schlüsselaustausch: <ph name="POST_QUANTUM" />.</translation>
++<translation id="3850891575144984747"><ph name="BEGIN_LINK" /><ph name="PROTOCOL" /> für <ph name="SITE" /> 30 Tage lang erlauben<ph name="END_LINK" /></translation>
++<translation id="4376382891271570399">Schwache Verbindung blockiert</translation>
++<translation id="5419952360541167901">Diese Verbindung erfüllt die TLS-Richtlinie nicht</translation>
++<translation id="8716740331355559764">Der Server <ph name="SITE" /> unterstützt das geforderte Protokoll nicht. Wenn du fortfährst, wird das oben angezeigte schwächere Protokoll für diesen Server 30 Tage lang akzeptiert. Fahre nur fort, wenn du dieser Verbindung vertraust.</translation>
++<translation id="5011987308990258059">30 Tage lang erlauben</translation>
++<translation id="6870041719506765052">Diese Server unterstützen TLS 1.3 mit ChaCha20-Poly1305 nicht:</translation>
++<translation id="8555183325704846423">Teile dieser Seite wurden blockiert</translation>
+ </translationbundle>
+\ No newline at end of file
+diff --git a/chrome/app/sechromium_strings.grdp b/chrome/app/sechromium_strings.grdp
+new file mode 100644
+index 0000000..80d1e86
+--- /dev/null
++++ b/chrome/app/sechromium_strings.grdp
+@@ -0,0 +1,36 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Sechromium specific strings (included from generated_resources.grd). -->
++<grit-part>
++  <!-- Strict TLS interstitial -->
++  <message name="IDS_SECHROMIUM_STRICT_TLS_TITLE" desc="Tab title of the interstitial shown when a server does not support TLS 1.3 with ChaCha20-Poly1305.">
++    Weak connection blocked
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_HEADING" desc="Heading of the interstitial shown when a server does not support TLS 1.3 with ChaCha20-Poly1305.">
++    This connection does not meet the TLS policy
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_PRIMARY_PARAGRAPH" desc="Main paragraph of the strict TLS interstitial. Names the host, the negotiated TLS parameters and whether a post-quantum key exchange was used.">
++    <ph name="BEGIN_BOLD">&lt;strong&gt;</ph><ph name="SITE">$1<ex>example.com</ex></ph><ph name="END_BOLD">&lt;/strong&gt;</ph> only offers <ph name="BEGIN_BOLD_PROTOCOL">&lt;strong&gt;</ph><ph name="PROTOCOL">$2<ex>TLS 1.2, ECDHE_RSA, AES_128_GCM, X25519</ex></ph><ph name="END_BOLD_PROTOCOL">&lt;/strong&gt;</ph>. By default only TLS 1.3 with ChaCha20-Poly1305 is allowed. Post-quantum key exchange: <ph name="POST_QUANTUM">$3<ex>no</ex></ph>.
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_EXPLANATION" desc="Explanation in the details section of the strict TLS interstitial.">
++    The server <ph name="SITE">$1<ex>example.com</ex></ph> does not support the required protocol. If you continue, the weaker protocol shown above will be accepted for this server for 30 days. Only continue if you trust this connection.
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_PROCEED_PARAGRAPH" desc="Link in the details section of the strict TLS interstitial that allows the weaker protocol for this server for 30 days.">
++    <ph name="BEGIN_LINK">&lt;a href="#" id="proceed-link"&gt;</ph>Allow <ph name="PROTOCOL">$2<ex>TLS 1.2, ECDHE_RSA, AES_128_GCM, X25519</ex></ph> for <ph name="SITE">$1<ex>example.com</ex></ph> for 30 days<ph name="END_LINK">&lt;/a&gt;</ph>
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_POST_QUANTUM_YES" desc="Value shown in the strict TLS interstitial when a post-quantum key exchange was negotiated.">
++    yes
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_POST_QUANTUM_NO" desc="Value shown in the strict TLS interstitial when only a classical key exchange was negotiated.">
++    no (classical key exchange)
++  </message>
++  <!-- Strict TLS: blocked subresources (Android message) -->
++  <message name="IDS_SECHROMIUM_STRICT_TLS_SUBRESOURCE_TITLE" desc="Title of the message shown when parts of a page were blocked because their servers do not support TLS 1.3 with ChaCha20-Poly1305.">
++    Parts of this page were blocked
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_SUBRESOURCE_DESCRIPTION" desc="Description of the message shown when parts of a page were blocked by the strict TLS policy. Followed by one line per server with the protocol it offers.">
++    These servers do not support TLS 1.3 with ChaCha20-Poly1305:
++  </message>
++  <message name="IDS_SECHROMIUM_STRICT_TLS_SUBRESOURCE_ALLOW" desc="Button of the message that allows the listed servers with the protocols they offer for 30 days.">
++    Allow for 30 days
++  </message>
++</grit-part>
+diff --git a/chrome/browser/about_flags.cc b/chrome/browser/about_flags.cc
+index 28eb970..2b32757 100644
+--- a/chrome/browser/about_flags.cc
++++ b/chrome/browser/about_flags.cc
+@@ -206,6 +206,7 @@
+ #include "components/trusted_vault/features.h"
+ #include "components/ui_devtools/switches.h"
+ #include "components/ungoogled/ungoogled_switches.h"
++#include "chrome/browser/ssl/sechromium_strict_tls.h"
+ #include "components/universal_optout/features.h"
+ #include "components/variations/variations_switches.h"
+ #include "components/version_info/channel.h"
+@@ -5404,6 +5405,7 @@ const FeatureEntry kFeatureEntries[] = {
+ #include "chrome/browser/bromite_flag_entries.h"
+ #include "chrome/browser/ungoogled_platform_flag_entries.h"
+ #include "chrome/browser/existing_switch_flag_entries.h"
++#include "chrome/browser/sechromium_flag_entries.h"
+ // Include generated flags for flag unexpiry; see //docs/flag_expiry.md and
+ // //tools/flags/generate_unexpire_flags.py.
+ #include "build/chromeos_buildflags.h"
+diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+index 7bebfa4..fd7f5c5 100644
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/ssl/chrome_security_blocking_page_factory.h"
+ #include "chrome/browser/ssl/https_defaulted_callbacks.h"
+ #include "chrome/browser/ssl/https_upgrades_navigation_throttle.h"
++#include "chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.h"
+ #include "chrome/browser/ssl/typed_navigation_upgrade_throttle.h"
+ #include "chrome/browser/supervised_user/classify_url_navigation_throttle.h"
+ #include "chrome/browser/supervised_user/supervised_user_google_auth_navigation_throttle.h"
+@@ -435,6 +436,8 @@ void CreateAndAddChromeThrottlesForNavigation(
+           Profile::FromBrowserContext(context)),
+       SafeSearchFactory::GetForBrowserContext(context)));
+ 
++  SechromiumStrictTlsNavigationThrottle::MaybeCreateAndAdd(registry);
++
+   registry.AddThrottle(std::make_unique<SSLErrorNavigationThrottle>(
+       registry, base::BindOnce(&HandleSSLErrorWrapper),
+       base::BindOnce(&IsInWebApp),
+diff --git a/chrome/browser/component_updater/pki_metadata_component_installer_browsertest.cc b/chrome/browser/component_updater/pki_metadata_component_installer_browsertest.cc
+index e50ac0c..45be861 100644
+--- a/chrome/browser/component_updater/pki_metadata_component_installer_browsertest.cc
++++ b/chrome/browser/component_updater/pki_metadata_component_installer_browsertest.cc
+@@ -767,6 +767,7 @@ class PKIMetadataComponentChromeRootStoreUpdateTest
+   void OnSSLConfigUpdated(network::mojom::SSLConfigPtr ssl_config) override {
+     last_ssl_config_ = ssl_config->Clone();
+   }
++  void Flush(FlushCallback callback) override { std::move(callback).Run(); }
+ 
+   const network::mojom::SSLConfig& last_ssl_config() const {
+     return *last_ssl_config_;
+diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
+index b9c95d9..02d8464 100644
+--- a/chrome/browser/net/system_network_context_manager.cc
++++ b/chrome/browser/net/system_network_context_manager.cc
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/net/default_dns_over_https_config_source.h"
+ #include "chrome/browser/safe_browsing/safe_browsing_service.h"
+ #include "chrome/browser/ssl/sct_reporting_service.h"
++#include "chrome/browser/ssl/sechromium_strict_tls.h"
+ #include "chrome/browser/ssl/ssl_config_service_manager.h"
+ #include "chrome/browser/task_manager/sampling/task_manager_impl.h"
+ #include "chrome/common/channel_info.h"
+@@ -644,6 +645,12 @@ SystemNetworkContextManager::SystemNetworkContextManager(
+     is_quic_allowed_ = value->GetBool();
+   }
+ #endif  // !BUILDFLAG(IS_ANDROID)
++  // Sechromium: QUIC uses its own TLS stack configuration that is not subject
++  // to the strict TLS policy (and always protects Initial packets with
++  // AES-128-GCM), so it is disabled while the policy is active.
++  if (sechromium::IsStrictTlsEnabled()) {
++    is_quic_allowed_ = false;
++  }
+   shared_url_loader_factory_ = new URLLoaderFactoryForSystem(this);
+ 
+   pref_change_registrar_.Init(local_state_);
+diff --git a/chrome/browser/net/system_network_context_manager.h b/chrome/browser/net/system_network_context_manager.h
+index cda4917..f5cf5f6 100644
+--- a/chrome/browser/net/system_network_context_manager.h
++++ b/chrome/browser/net/system_network_context_manager.h
+@@ -121,6 +121,12 @@ class SystemNetworkContextManager {
+   // NetworkService, and for those using the network service (if enabled).
+   void DisableQuic();
+ 
++  // Sechromium: the SSL configuration of all network contexts, e.g. to wait
++  // until a new strict TLS exception has been applied.
++  SSLConfigServiceManager* ssl_config_service_manager() {
++    return &ssl_config_service_manager_;
++  }
++
+   // Returns an mojo::PendingReceiver<SSLConfigClient> that can be passed as a
+   // NetworkContextParam.
+   mojo::PendingReceiver<network::mojom::SSLConfigClient>
+diff --git a/chrome/browser/sechromium_flag_entries.h b/chrome/browser/sechromium_flag_entries.h
+new file mode 100644
+index 0000000..e5b08eb
+--- /dev/null
++++ b/chrome/browser/sechromium_flag_entries.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Sechromium entries for chrome://flags. Included inside kFeatureEntries in
++// chrome/browser/about_flags.cc, after the ungoogled-chromium entries.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_
++#define CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_
++    {"sechromium-strict-tls",
++     "Strict TLS (TLS 1.3 + ChaCha20-Poly1305 only)",
++     "Only TLS 1.3 connections using ChaCha20-Poly1305 are allowed without "
++     "asking. Any other connection shows a warning page naming the negotiated "
++     "protocol; allowing it is remembered per server for 30 days. QUIC is "
++     "disabled while this is enabled. Sechromium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(sechromium::kStrictTls)},
++#endif  // CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_
+diff --git a/chrome/browser/ssl/BUILD.gn b/chrome/browser/ssl/BUILD.gn
+index a83a5c3..a2669b9 100644
+--- a/chrome/browser/ssl/BUILD.gn
++++ b/chrome/browser/ssl/BUILD.gn
+@@ -24,6 +24,9 @@ source_set("ssl") {
+     "sct_reporting_service.h",
+     "sct_reporting_service_factory.h",
+     "secure_origin_policy_handler.h",
++    "sechromium_strict_tls.h",
++    "sechromium_strict_tls_blocking_page.h",
++    "sechromium_strict_tls_navigation_throttle.h",
+     "secure_origin_prefs_observer.h",
+     "security_state_event_observer.h",
+     "ssl_client_certificate_selector.h",
+@@ -68,6 +71,7 @@ source_set("ssl") {
+       "chrome_security_state_client.h",
+       "chrome_security_state_model_delegate.h",
+       "known_interception_disclosure_message_delegate.h",
++      "sechromium_strict_tls_subresource_notifier.h",
+     ]
+     public_deps += [
+       "//components/messages/android",
+@@ -103,6 +107,9 @@ source_set("impl") {
+     "sct_reporting_service.cc",
+     "sct_reporting_service_factory.cc",
+     "secure_origin_policy_handler.cc",
++    "sechromium_strict_tls.cc",
++    "sechromium_strict_tls_blocking_page.cc",
++    "sechromium_strict_tls_navigation_throttle.cc",
+     "secure_origin_prefs_observer.cc",
+     "security_state_event_observer.cc",
+     "ssl_config_overlay.cc",
+@@ -139,6 +146,11 @@ source_set("impl") {
+     "//components/password_manager/core/browser:metrics_util",
+     "//components/pref_registry",
+     "//components/safe_browsing/core/browser:safe_browsing_metrics_collector",
++
++    # Sechromium strict TLS.
++    "//chrome/app:generated_resources",
++    "//components/strings:components_strings",
++    "//third_party/boringssl",
+   ]
+ 
+   if (enable_captive_portal_detection) {
+@@ -152,6 +164,7 @@ source_set("impl") {
+       "chrome_security_state_client.cc",
+       "chrome_security_state_model_delegate.cc",
+       "known_interception_disclosure_message_delegate.cc",
++      "sechromium_strict_tls_subresource_notifier.cc",
+     ]
+     deps += [
+       "//chrome/android:chrome_jni_headers",
+diff --git a/chrome/browser/ssl/https_upgrades_interceptor.cc b/chrome/browser/ssl/https_upgrades_interceptor.cc
+index 6fff9bd..cc84bd1 100644
+--- a/chrome/browser/ssl/https_upgrades_interceptor.cc
++++ b/chrome/browser/ssl/https_upgrades_interceptor.cc
+@@ -718,6 +718,13 @@ bool HttpsUpgradesInterceptor::MaybeCreateLoaderForResponse(
+     return false;
+   }
+ 
++  // Sechromium: the server speaks TLS but not with the strict TLS policy.
++  // Never fall back to plaintext HTTP for this; the strict TLS interstitial
++  // lets the user decide about the TLS downgrade instead.
++  if (status.error_code == net::ERR_SSL_SECHROMIUM_STRICT_TLS) {
++    return false;
++  }
++
+   auto* web_contents =
+       content::WebContents::FromFrameTreeNodeId(frame_tree_node_id_);
+   if (!web_contents) {
+diff --git a/chrome/browser/ssl/ocsp_browsertest.cc b/chrome/browser/ssl/ocsp_browsertest.cc
+index 919a9c7..68c4d65 100644
+--- a/chrome/browser/ssl/ocsp_browsertest.cc
++++ b/chrome/browser/ssl/ocsp_browsertest.cc
+@@ -160,6 +160,7 @@ class OCSPBrowserTest : public InProcessBrowserTest,
+     if (ssl_config_updated_callback_)
+       ssl_config_updated_callback_.Run();
+   }
++  void Flush(FlushCallback callback) override { std::move(callback).Run(); }
+ 
+   const network::mojom::SSLConfig& last_ssl_config() const {
+     return *last_ssl_config_;
+diff --git a/chrome/browser/ssl/sechromium_strict_tls.cc b/chrome/browser/ssl/sechromium_strict_tls.cc
+new file mode 100644
+index 0000000..85c11c4
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls.cc
+@@ -0,0 +1,183 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ssl/sechromium_strict_tls.h"
++
++#include <optional>
++#include <string_view>
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "net/ssl/ssl_cipher_suite_names.h"
++#include "net/ssl/ssl_config.h"
++#include "net/ssl/ssl_connection_status_flags.h"
++#include "third_party/boringssl/src/include/openssl/ssl.h"
++
++namespace sechromium {
++
++namespace {
++
++constexpr char kExpiresKey[] = "expires";
++constexpr char kVersionKey[] = "version";
++constexpr char kCipherKey[] = "cipher";
++constexpr char kGroupKey[] = "group";
++
++std::optional<base::Time> GetExpiry(const base::DictValue& entry) {
++  const std::string* expires = entry.FindString(kExpiresKey);
++  int64_t internal_value = 0;
++  if (!expires || !base::StringToInt64(*expires, &internal_value)) {
++    return std::nullopt;
++  }
++  return base::Time::FromDeltaSinceWindowsEpoch(
++      base::Microseconds(internal_value));
++}
++
++}  // namespace
++
++BASE_FEATURE(kStrictTls, base::FEATURE_ENABLED_BY_DEFAULT);
++
++void RegisterStrictTlsLocalStatePrefs(PrefRegistrySimple* registry) {
++  registry->RegisterDictionaryPref(kStrictTlsExceptionsPref);
++}
++
++bool IsStrictTlsEnabled() {
++  return base::FeatureList::IsEnabled(kStrictTls);
++}
++
++std::vector<StrictTlsException> GetStrictTlsExceptions(
++    const PrefService* local_state,
++    base::Time now) {
++  std::vector<StrictTlsException> result;
++  if (!local_state) {
++    return result;
++  }
++  const base::DictValue& dict = local_state->GetDict(kStrictTlsExceptionsPref);
++  for (const auto [host, value] : dict) {
++    const base::DictValue* entry = value.GetIfDict();
++    if (!entry) {
++      continue;
++    }
++    std::optional<base::Time> expiry = GetExpiry(*entry);
++    if (!expiry || *expiry <= now) {
++      continue;
++    }
++    StrictTlsException exception;
++    exception.host = host;
++    exception.version =
++        static_cast<uint16_t>(entry->FindInt(kVersionKey).value_or(0));
++    exception.cipher_suite =
++        static_cast<uint16_t>(entry->FindInt(kCipherKey).value_or(0));
++    exception.key_exchange_group =
++        static_cast<uint16_t>(entry->FindInt(kGroupKey).value_or(0));
++    exception.expiry = *expiry;
++    if (exception.version != net::SSL_PROTOCOL_VERSION_TLS1_2 &&
++        exception.version != net::SSL_PROTOCOL_VERSION_TLS1_3) {
++      continue;
++    }
++    result.push_back(std::move(exception));
++  }
++  return result;
++}
++
++void AddStrictTlsException(PrefService* local_state,
++                           const std::string& host,
++                           uint16_t version,
++                           uint16_t cipher_suite,
++                           uint16_t key_exchange_group,
++                           base::Time now) {
++  if (!local_state || host.empty()) {
++    return;
++  }
++  ScopedDictPrefUpdate update(local_state, kStrictTlsExceptionsPref);
++  base::DictValue& dict = update.Get();
++
++  // Drop expired entries so the list does not grow forever.
++  std::vector<std::string> expired;
++  for (const auto [existing_host, value] : dict) {
++    const base::DictValue* entry = value.GetIfDict();
++    std::optional<base::Time> expiry =
++        entry ? GetExpiry(*entry) : std::nullopt;
++    if (!expiry || *expiry <= now) {
++      expired.push_back(existing_host);
++    }
++  }
++  for (const std::string& expired_host : expired) {
++    dict.Remove(expired_host);
++  }
++
++  base::DictValue entry;
++  entry.Set(kExpiresKey,
++            base::NumberToString((now + kStrictTlsExceptionLifetime)
++                                     .ToDeltaSinceWindowsEpoch()
++                                     .InMicroseconds()));
++  entry.Set(kVersionKey, static_cast<int>(version));
++  entry.Set(kCipherKey, static_cast<int>(cipher_suite));
++  entry.Set(kGroupKey, static_cast<int>(key_exchange_group));
++  // Hosts may contain dots, so use the path-less setter.
++  dict.Set(host, std::move(entry));
++}
++
++void ClearStrictTlsExceptions(PrefService* local_state) {
++  if (local_state) {
++    local_state->ClearPref(kStrictTlsExceptionsPref);
++  }
++}
++
++bool IsPostQuantumGroup(uint16_t key_exchange_group) {
++  if (key_exchange_group == 0) {
++    return false;
++  }
++  const char* name = SSL_get_group_name(key_exchange_group);
++  if (!name) {
++    return false;
++  }
++  std::string_view group_name(name);
++  return group_name.find("MLKEM") != std::string_view::npos ||
++         group_name.find("Kyber") != std::string_view::npos;
++}
++
++std::string DescribeTlsParameters(uint16_t version,
++                                  uint16_t cipher_suite,
++                                  uint16_t key_exchange_group) {
++  const char* version_str = "TLS (unknown version)";
++  if (version == net::SSL_PROTOCOL_VERSION_TLS1_3) {
++    net::SSLVersionToString(&version_str, net::SSL_CONNECTION_VERSION_TLS1_3);
++  } else if (version == net::SSL_PROTOCOL_VERSION_TLS1_2) {
++    net::SSLVersionToString(&version_str, net::SSL_CONNECTION_VERSION_TLS1_2);
++  }
++
++  const char* key_exchange_str = nullptr;
++  const char* cipher_str = nullptr;
++  const char* mac_str = nullptr;
++  bool is_aead = false;
++  bool is_tls13 = false;
++  net::SSLCipherSuiteToStrings(&key_exchange_str, &cipher_str, &mac_str,
++                               &is_aead, &is_tls13, cipher_suite);
++
++  std::string description = version_str;
++  if (key_exchange_str && !is_tls13) {
++    base::StrAppend(&description, {", ", key_exchange_str});
++  }
++  if (cipher_str) {
++    base::StrAppend(&description, {", ", cipher_str});
++  }
++  if (mac_str && !is_aead) {
++    base::StrAppend(&description, {", ", mac_str});
++  }
++  if (key_exchange_group) {
++    const char* group_name = SSL_get_group_name(key_exchange_group);
++    const std::string group = group_name
++                                  ? std::string(group_name)
++                                  : base::NumberToString(key_exchange_group);
++    base::StrAppend(&description, {", ", group});
++  }
++  return description;
++}
++
++}  // namespace sechromium
+diff --git a/chrome/browser/ssl/sechromium_strict_tls.h b/chrome/browser/ssl/sechromium_strict_tls.h
+new file mode 100644
+index 0000000..f087752
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls.h
+@@ -0,0 +1,83 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_H_
++#define CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_H_
++
++#include <stdint.h>
++
++#include <string>
++#include <vector>
++
++#include "base/feature_list.h"
++#include "base/time/time.h"
++
++class PrefRegistrySimple;
++class PrefService;
++
++// Sechromium strict TLS policy.
++//
++// By default every TLS connection must negotiate TLS 1.3 with
++// TLS_CHACHA20_POLY1305_SHA256 (the post-quantum hybrid key exchange is still
++// preferred whenever the server supports it). If a server cannot do that, the
++// network service probes what it would negotiate without the policy and the
++// navigation fails with net::ERR_SSL_SECHROMIUM_STRICT_TLS. The user then sees
++// an interstitial that names the protocol, and can accept the downgrade for
++// that host for kStrictTlsExceptionLifetime.
++namespace sechromium {
++
++// Master switch, exposed in chrome://flags as #sechromium-strict-tls.
++BASE_DECLARE_FEATURE(kStrictTls);
++
++// Local state dictionary: host -> {"expires": <int64 internal time value as
++// string>, "version": int, "cipher": int, "group": int}.
++inline constexpr char kStrictTlsExceptionsPref[] =
++    "sechromium.strict_tls.exceptions";
++
++// How long an accepted downgrade is remembered for a host.
++inline constexpr base::TimeDelta kStrictTlsExceptionLifetime = base::Days(30);
++
++struct StrictTlsException {
++  std::string host;
++  // SSL_PROTOCOL_VERSION_* value the user accepted. Later connections to the
++  // host never negotiate a lower version without asking again.
++  uint16_t version = 0;
++  uint16_t cipher_suite = 0;
++  uint16_t key_exchange_group = 0;
++  base::Time expiry;
++};
++
++void RegisterStrictTlsLocalStatePrefs(PrefRegistrySimple* registry);
++
++bool IsStrictTlsEnabled();
++
++// Returns the exceptions that have not expired at `now`.
++std::vector<StrictTlsException> GetStrictTlsExceptions(
++    const PrefService* local_state,
++    base::Time now);
++
++// Stores (or refreshes) the exception for `host`, expiring
++// kStrictTlsExceptionLifetime after `now`, and drops expired entries.
++void AddStrictTlsException(PrefService* local_state,
++                           const std::string& host,
++                           uint16_t version,
++                           uint16_t cipher_suite,
++                           uint16_t key_exchange_group,
++                           base::Time now);
++
++// Removes all exceptions.
++void ClearStrictTlsExceptions(PrefService* local_state);
++
++// True for hybrid/pure ML-KEM (and the legacy Kyber draft) key exchanges.
++bool IsPostQuantumGroup(uint16_t key_exchange_group);
++
++// Human readable, untranslated protocol description, e.g.
++// "TLS 1.2, ECDHE_RSA, AES_128_GCM, X25519".
++std::string DescribeTlsParameters(uint16_t version,
++                                  uint16_t cipher_suite,
++                                  uint16_t key_exchange_group);
++
++}  // namespace sechromium
++
++#endif  // CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_H_
+diff --git a/chrome/browser/ssl/sechromium_strict_tls_blocking_page.cc b/chrome/browser/ssl/sechromium_strict_tls_blocking_page.cc
+new file mode 100644
+index 0000000..9ee0936
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls_blocking_page.cc
+@@ -0,0 +1,205 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ssl/sechromium_strict_tls_blocking_page.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/strings/escape.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/interstitials/chrome_settings_page_helper.h"
++#include "chrome/browser/net/system_network_context_manager.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ssl/sechromium_strict_tls.h"
++#include "chrome/browser/ssl/ssl_config_service_manager.h"
++#include "chrome/common/webui_url_constants.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/security_interstitials/core/common_string_util.h"
++#include "components/security_interstitials/core/controller_client.h"
++#include "components/security_interstitials/core/metrics_helper.h"
++#include "components/strings/grit/components_strings.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/host_port_pair.h"
++#include "net/base/net_errors.h"
++#include "ui/base/l10n/l10n_util.h"
++
++namespace {
++
++std::unique_ptr<security_interstitials::MetricsHelper> CreateMetricsHelper(
++    const GURL& url) {
++  security_interstitials::MetricsHelper::ReportDetails settings;
++  settings.metric_prefix = "sechromium_strict_tls";
++  return std::make_unique<security_interstitials::MetricsHelper>(url, settings,
++                                                                 nullptr);
++}
++
++void ReloadIfAlive(base::WeakPtr<content::WebContents> web_contents) {
++  if (web_contents) {
++    web_contents->GetController().Reload(content::ReloadType::NORMAL,
++                                         /*check_for_repost=*/false);
++  }
++}
++
++}  // namespace
++
++SechromiumStrictTlsControllerClient::SechromiumStrictTlsControllerClient(
++    content::WebContents* web_contents,
++    const GURL& request_url,
++    uint16_t version,
++    uint16_t cipher_suite,
++    uint16_t key_exchange_group)
++    : SecurityInterstitialControllerClient(
++          web_contents,
++          CreateMetricsHelper(request_url),
++          Profile::FromBrowserContext(web_contents->GetBrowserContext())
++              ->GetPrefs(),
++          g_browser_process->GetApplicationLocale(),
++          GURL(chrome::kChromeUINewTabURL),
++          ChromeSettingsPageHelper::CreateChromeSettingsPageHelper()),
++      web_contents_(web_contents->GetWeakPtr()),
++      request_url_(request_url),
++      version_(version),
++      cipher_suite_(cipher_suite),
++      key_exchange_group_(key_exchange_group) {}
++
++SechromiumStrictTlsControllerClient::~SechromiumStrictTlsControllerClient() =
++    default;
++
++void SechromiumStrictTlsControllerClient::GoBack() {
++  SecurityInterstitialControllerClient::GoBackAfterNavigationCommitted();
++}
++
++void SechromiumStrictTlsControllerClient::Proceed() {
++  // The network stack keys exceptions by the host without IPv6 brackets.
++  const std::string host = net::HostPortPair::FromURL(request_url_).host();
++  sechromium::AddStrictTlsException(g_browser_process->local_state(), host,
++                                    version_, cipher_suite_,
++                                    key_exchange_group_, base::Time::Now());
++
++  // Only reload once every network context applied the new exception;
++  // otherwise the reload could race the configuration update and fail again.
++  base::OnceClosure reload = base::BindOnce(&ReloadIfAlive, web_contents_);
++  SystemNetworkContextManager* manager =
++      g_browser_process->system_network_context_manager();
++  if (manager) {
++    manager->ssl_config_service_manager()->FlushSSLConfig(std::move(reload));
++  } else {
++    std::move(reload).Run();
++  }
++}
++
++// static
++const security_interstitials::SecurityInterstitialPage::TypeID
++    SechromiumStrictTlsBlockingPage::kTypeForTesting =
++        &SechromiumStrictTlsBlockingPage::kTypeForTesting;
++
++SechromiumStrictTlsBlockingPage::SechromiumStrictTlsBlockingPage(
++    content::WebContents* web_contents,
++    const GURL& request_url,
++    std::unique_ptr<SechromiumStrictTlsControllerClient> controller_client,
++    uint16_t version,
++    uint16_t cipher_suite,
++    uint16_t key_exchange_group)
++    : SecurityInterstitialPage(web_contents,
++                               request_url,
++                               std::move(controller_client)),
++      version_(version),
++      cipher_suite_(cipher_suite),
++      key_exchange_group_(key_exchange_group) {}
++
++SechromiumStrictTlsBlockingPage::~SechromiumStrictTlsBlockingPage() = default;
++
++void SechromiumStrictTlsBlockingPage::OnInterstitialClosing() {}
++
++security_interstitials::SecurityInterstitialPage::TypeID
++SechromiumStrictTlsBlockingPage::GetTypeForTesting() {
++  return SechromiumStrictTlsBlockingPage::kTypeForTesting;
++}
++
++void SechromiumStrictTlsBlockingPage::CommandReceived(
++    const std::string& command) {
++  if (command == "\"pageLoadComplete\"") {
++    return;
++  }
++  int cmd = 0;
++  if (!base::StringToInt(command, &cmd)) {
++    return;
++  }
++  switch (cmd) {
++    case security_interstitials::CMD_DONT_PROCEED:
++      controller()->GoBack();
++      break;
++    case security_interstitials::CMD_PROCEED:
++      controller()->Proceed();
++      break;
++    case security_interstitials::CMD_RELOAD:
++      controller()->Reload();
++      break;
++    default:
++      // Other commands (details toggle, help links, ...) need no handling.
++      break;
++  }
++}
++
++void SechromiumStrictTlsBlockingPage::PopulateInterstitialStrings(
++    base::DictValue& load_time_data) {
++  const std::u16string host = base::EscapeForHTML(
++      security_interstitials::common_string_util::GetFormattedHostName(
++          request_url()));
++  const std::u16string protocol =
++      base::EscapeForHTML(base::UTF8ToUTF16(sechromium::DescribeTlsParameters(
++          version_, cipher_suite_, key_exchange_group_)));
++  const std::u16string post_quantum = l10n_util::GetStringUTF16(
++      sechromium::IsPostQuantumGroup(key_exchange_group_)
++          ? IDS_SECHROMIUM_STRICT_TLS_POST_QUANTUM_YES
++          : IDS_SECHROMIUM_STRICT_TLS_POST_QUANTUM_NO);
++
++  // Reuse the layout of the overridable certificate error page: "Back to
++  // safety" as primary button, the details section holds the proceed link.
++  load_time_data.Set("type", "SSL");
++  load_time_data.Set("errorCode",
++                     net::ErrorToString(net::ERR_SSL_SECHROMIUM_STRICT_TLS));
++  load_time_data.Set("overridable", true);
++  load_time_data.Set("bad_clock", false);
++  load_time_data.Set("hide_primary_button", false);
++  load_time_data.Set("is_qwac_enabled", false);
++  load_time_data.Set("openDetails",
++                     l10n_util::GetStringUTF16(IDS_SSL_OPEN_DETAILS_BUTTON));
++  load_time_data.Set("closeDetails",
++                     l10n_util::GetStringUTF16(IDS_SSL_CLOSE_DETAILS_BUTTON));
++  load_time_data.Set("optInLink", "");
++  load_time_data.Set("enhancedProtectionMessage", "");
++
++  load_time_data.Set(
++      "tabTitle", l10n_util::GetStringUTF16(IDS_SECHROMIUM_STRICT_TLS_TITLE));
++  load_time_data.Set(
++      "heading", l10n_util::GetStringUTF16(IDS_SECHROMIUM_STRICT_TLS_HEADING));
++  load_time_data.Set(
++      "primaryParagraph",
++      l10n_util::GetStringFUTF16(IDS_SECHROMIUM_STRICT_TLS_PRIMARY_PARAGRAPH,
++                                 host, protocol, post_quantum));
++  load_time_data.Set(
++      "explanationParagraph",
++      l10n_util::GetStringFUTF16(IDS_SECHROMIUM_STRICT_TLS_EXPLANATION, host));
++  load_time_data.Set(
++      "finalParagraph",
++      l10n_util::GetStringFUTF16(IDS_SECHROMIUM_STRICT_TLS_PROCEED_PARAGRAPH,
++                                 host, protocol));
++  load_time_data.Set(
++      "primaryButtonText",
++      l10n_util::GetStringUTF16(IDS_SSL_OVERRIDABLE_SAFETY_BUTTON));
++
++  // Fields read by the certificate debugging helper of the SSL layout.
++  for (const char* key :
++       {"subject", "issuer", "expirationDate", "currentDate", "pem", "ct"}) {
++    load_time_data.Set(key, "");
++  }
++}
+diff --git a/chrome/browser/ssl/sechromium_strict_tls_blocking_page.h b/chrome/browser/ssl/sechromium_strict_tls_blocking_page.h
+new file mode 100644
+index 0000000..5cb0aa4
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls_blocking_page.h
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_BLOCKING_PAGE_H_
++#define CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_BLOCKING_PAGE_H_
++
++#include <stdint.h>
++
++#include <memory>
++#include <string>
++
++#include "base/memory/weak_ptr.h"
++#include "components/security_interstitials/content/security_interstitial_controller_client.h"
++#include "components/security_interstitials/content/security_interstitial_page.h"
++#include "url/gurl.h"
++
++namespace content {
++class WebContents;
++}  // namespace content
++
++// Controller for the Sechromium strict TLS interstitial. "Proceed" stores a
++// strict TLS exception for the host (see sechromium_strict_tls.h), waits until
++// the network service applied it, and reloads.
++class SechromiumStrictTlsControllerClient
++    : public security_interstitials::SecurityInterstitialControllerClient {
++ public:
++  SechromiumStrictTlsControllerClient(content::WebContents* web_contents,
++                                      const GURL& request_url,
++                                      uint16_t version,
++                                      uint16_t cipher_suite,
++                                      uint16_t key_exchange_group);
++  SechromiumStrictTlsControllerClient(
++      const SechromiumStrictTlsControllerClient&) = delete;
++  SechromiumStrictTlsControllerClient& operator=(
++      const SechromiumStrictTlsControllerClient&) = delete;
++  ~SechromiumStrictTlsControllerClient() override;
++
++  // security_interstitials::ControllerClient:
++  void GoBack() override;
++  void Proceed() override;
++
++ private:
++  base::WeakPtr<content::WebContents> web_contents_;
++  const GURL request_url_;
++  const uint16_t version_;
++  const uint16_t cipher_suite_;
++  const uint16_t key_exchange_group_;
++};
++
++// Interstitial shown when a main-frame navigation failed with
++// net::ERR_SSL_SECHROMIUM_STRICT_TLS. Shows the protocol the server offers
++// instead of TLS 1.3 + ChaCha20-Poly1305 and lets the user accept it for the
++// host for 30 days.
++class SechromiumStrictTlsBlockingPage
++    : public security_interstitials::SecurityInterstitialPage {
++ public:
++  static const security_interstitials::SecurityInterstitialPage::TypeID
++      kTypeForTesting;
++
++  SechromiumStrictTlsBlockingPage(
++      content::WebContents* web_contents,
++      const GURL& request_url,
++      std::unique_ptr<SechromiumStrictTlsControllerClient> controller_client,
++      uint16_t version,
++      uint16_t cipher_suite,
++      uint16_t key_exchange_group);
++  SechromiumStrictTlsBlockingPage(const SechromiumStrictTlsBlockingPage&) =
++      delete;
++  SechromiumStrictTlsBlockingPage& operator=(
++      const SechromiumStrictTlsBlockingPage&) = delete;
++  ~SechromiumStrictTlsBlockingPage() override;
++
++  // security_interstitials::SecurityInterstitialPage:
++  void OnInterstitialClosing() override;
++  security_interstitials::SecurityInterstitialPage::TypeID GetTypeForTesting()
++      override;
++
++ protected:
++  // security_interstitials::SecurityInterstitialPage:
++  void CommandReceived(const std::string& command) override;
++  void PopulateInterstitialStrings(base::DictValue& load_time_data) override;
++
++ private:
++  const uint16_t version_;
++  const uint16_t cipher_suite_;
++  const uint16_t key_exchange_group_;
++};
++
++#endif  // CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_BLOCKING_PAGE_H_
+diff --git a/chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.cc b/chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.cc
+new file mode 100644
+index 0000000..93fbc3d
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.cc
+@@ -0,0 +1,109 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "build/build_config.h"
++#include "chrome/browser/ssl/sechromium_strict_tls.h"
++#include "chrome/browser/ssl/sechromium_strict_tls_blocking_page.h"
++#include "components/security_interstitials/content/security_interstitial_tab_helper.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "net/base/host_port_pair.h"
++#include "net/base/net_errors.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/ssl_config.mojom.h"
++
++#if BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.h"
++#endif
++
++// static
++void SechromiumStrictTlsNavigationThrottle::MaybeCreateAndAdd(
++    content::NavigationThrottleRegistry& registry) {
++  if (!sechromium::IsStrictTlsEnabled()) {
++    return;
++  }
++#if BUILDFLAG(IS_ANDROID)
++  // Attached on the first navigation of a tab, before any subresource loads.
++  SechromiumStrictTlsSubresourceNotifier::CreateForWebContents(
++      registry.GetNavigationHandle().GetWebContents());
++#endif
++  registry.AddThrottle(
++      std::make_unique<SechromiumStrictTlsNavigationThrottle>(registry));
++}
++
++SechromiumStrictTlsNavigationThrottle::SechromiumStrictTlsNavigationThrottle(
++    content::NavigationThrottleRegistry& registry)
++    : content::NavigationThrottle(registry) {}
++
++SechromiumStrictTlsNavigationThrottle::
++    ~SechromiumStrictTlsNavigationThrottle() = default;
++
++content::NavigationThrottle::ThrottleCheckResult
++SechromiumStrictTlsNavigationThrottle::WillFailRequest() {
++  content::NavigationHandle* handle = navigation_handle();
++  if (handle->GetNetErrorCode() != net::ERR_SSL_SECHROMIUM_STRICT_TLS) {
++    return content::NavigationThrottle::PROCEED;
++  }
++  // Subframes get the regular network error page; the subresource notice
++  // lets the user allow them.
++  if (!handle->IsInPrimaryMainFrame()) {
++    return content::NavigationThrottle::PROCEED;
++  }
++
++  const net::HostPortPair host_port = net::HostPortPair::FromURL(
++      handle->GetURL());
++  network::mojom::NetworkContext* network_context =
++      handle->GetWebContents()
++          ->GetBrowserContext()
++          ->GetDefaultStoragePartition()
++          ->GetNetworkContext();
++  network_context->GetStrictTlsProbeResult(
++      host_port.host(), host_port.port(),
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          base::BindOnce(&SechromiumStrictTlsNavigationThrottle::OnProbeResult,
++                         weak_factory_.GetWeakPtr()),
++          network::mojom::StrictTlsProbeResultPtr()));
++  return content::NavigationThrottle::DEFER;
++}
++
++void SechromiumStrictTlsNavigationThrottle::OnProbeResult(
++    network::mojom::StrictTlsProbeResultPtr result) {
++  if (!result) {
++    // Without the probe result there is nothing the user could knowingly
++    // accept; fall back to the regular network error page.
++    Resume();
++    return;
++  }
++
++  content::NavigationHandle* handle = navigation_handle();
++  content::WebContents* web_contents = handle->GetWebContents();
++  const GURL& url = handle->GetURL();
++  auto blocking_page = std::make_unique<SechromiumStrictTlsBlockingPage>(
++      web_contents, url,
++      std::make_unique<SechromiumStrictTlsControllerClient>(
++          web_contents, url, result->version, result->cipher_suite,
++          result->key_exchange_group),
++      result->version, result->cipher_suite, result->key_exchange_group);
++  std::string html = blocking_page->GetHTMLContents();
++  security_interstitials::SecurityInterstitialTabHelper::AssociateBlockingPage(
++      handle, std::move(blocking_page));
++  CancelDeferredNavigation(content::NavigationThrottle::ThrottleCheckResult(
++      content::NavigationThrottle::CANCEL, net::ERR_SSL_SECHROMIUM_STRICT_TLS,
++      std::move(html)));
++}
++
++const char* SechromiumStrictTlsNavigationThrottle::GetNameForLogging() {
++  return "SechromiumStrictTlsNavigationThrottle";
++}
+diff --git a/chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.h b/chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.h
+new file mode 100644
+index 0000000..86c5684
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls_navigation_throttle.h
+@@ -0,0 +1,44 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_NAVIGATION_THROTTLE_H_
++#define CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_NAVIGATION_THROTTLE_H_
++
++#include "base/memory/weak_ptr.h"
++#include "content/public/browser/navigation_throttle.h"
++#include "services/network/public/mojom/ssl_config.mojom-forward.h"
++
++namespace content {
++class NavigationThrottleRegistry;
++}  // namespace content
++
++// Shows the Sechromium strict TLS interstitial when a primary main-frame
++// navigation fails with net::ERR_SSL_SECHROMIUM_STRICT_TLS. The parameters the
++// server offers are fetched from the network service, which recorded them in a
++// probe handshake.
++class SechromiumStrictTlsNavigationThrottle
++    : public content::NavigationThrottle {
++ public:
++  static void MaybeCreateAndAdd(content::NavigationThrottleRegistry& registry);
++
++  explicit SechromiumStrictTlsNavigationThrottle(
++      content::NavigationThrottleRegistry& registry);
++  SechromiumStrictTlsNavigationThrottle(
++      const SechromiumStrictTlsNavigationThrottle&) = delete;
++  SechromiumStrictTlsNavigationThrottle& operator=(
++      const SechromiumStrictTlsNavigationThrottle&) = delete;
++  ~SechromiumStrictTlsNavigationThrottle() override;
++
++  // content::NavigationThrottle:
++  content::NavigationThrottle::ThrottleCheckResult WillFailRequest() override;
++  const char* GetNameForLogging() override;
++
++ private:
++  void OnProbeResult(network::mojom::StrictTlsProbeResultPtr result);
++
++  base::WeakPtrFactory<SechromiumStrictTlsNavigationThrottle> weak_factory_{
++      this};
++};
++
++#endif  // CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_NAVIGATION_THROTTLE_H_
+diff --git a/chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.cc b/chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.cc
+new file mode 100644
+index 0000000..d13004c
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.cc
+@@ -0,0 +1,227 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.h"
++
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "chrome/browser/android/android_theme_resources.h"
++#include "chrome/browser/android/resource_mapper.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/net/system_network_context_manager.h"
++#include "chrome/browser/ssl/sechromium_strict_tls.h"
++#include "chrome/browser/ssl/ssl_config_service_manager.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/messages/android/message_dispatcher_bridge.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "net/base/host_port_pair.h"
++#include "net/base/net_errors.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "third_party/blink/public/mojom/loader/resource_load_info.mojom.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "url/gurl.h"
++
++namespace {
++
++// Bounds the message text and the number of exceptions one tap can add.
++constexpr size_t kMaxHosts = 8;
++
++void ReloadIfAlive(base::WeakPtr<content::WebContents> web_contents) {
++  if (web_contents) {
++    web_contents->GetController().Reload(content::ReloadType::NORMAL,
++                                         /*check_for_repost=*/true);
++  }
++}
++
++}  // namespace
++
++SechromiumStrictTlsSubresourceNotifier::SechromiumStrictTlsSubresourceNotifier(
++    content::WebContents* web_contents)
++    : content::WebContentsObserver(web_contents),
++      content::WebContentsUserData<SechromiumStrictTlsSubresourceNotifier>(
++          *web_contents) {}
++
++SechromiumStrictTlsSubresourceNotifier::
++    ~SechromiumStrictTlsSubresourceNotifier() {
++  DismissMessage();
++}
++
++void SechromiumStrictTlsSubresourceNotifier::ResourceLoadComplete(
++    content::RenderFrameHost* render_frame_host,
++    const content::GlobalRequestID& request_id,
++    const GURL& original_url,
++    const blink::mojom::ResourceLoadInfo& resource_load_info) {
++  if (resource_load_info.net_error != net::ERR_SSL_SECHROMIUM_STRICT_TLS ||
++      !render_frame_host || !render_frame_host->GetPage().IsPrimary()) {
++    return;
++  }
++  OnBlocked(resource_load_info.final_url);
++}
++
++void SechromiumStrictTlsSubresourceNotifier::DidFinishNavigation(
++    content::NavigationHandle* navigation_handle) {
++  if (navigation_handle->IsInPrimaryMainFrame() ||
++      navigation_handle->GetNetErrorCode() !=
++          net::ERR_SSL_SECHROMIUM_STRICT_TLS) {
++    return;
++  }
++  content::RenderFrameHost* parent =
++      navigation_handle->GetParentFrameOrOuterDocument();
++  if (!parent || !parent->GetPage().IsPrimary()) {
++    return;
++  }
++  OnBlocked(navigation_handle->GetURL());
++}
++
++void SechromiumStrictTlsSubresourceNotifier::PrimaryPageChanged(
++    content::Page& page) {
++  DismissMessage();
++  ++page_generation_;
++  hosts_.clear();
++  pending_hosts_.clear();
++  dismissed_on_page_ = false;
++}
++
++void SechromiumStrictTlsSubresourceNotifier::OnBlocked(const GURL& url) {
++  if (!url.SchemeIsCryptographic()) {
++    return;
++  }
++  const net::HostPortPair host_port = net::HostPortPair::FromURL(url);
++  const std::string& host = host_port.host();
++  if (host.empty() || hosts_.contains(host) || pending_hosts_.contains(host) ||
++      hosts_.size() + pending_hosts_.size() >= kMaxHosts) {
++    return;
++  }
++  pending_hosts_.insert(host);
++  web_contents()
++      ->GetBrowserContext()
++      ->GetDefaultStoragePartition()
++      ->GetNetworkContext()
++      ->GetStrictTlsProbeResult(
++          host, host_port.port(),
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++              base::BindOnce(
++                  &SechromiumStrictTlsSubresourceNotifier::OnProbeResult,
++                  weak_factory_.GetWeakPtr(), page_generation_, host),
++              network::mojom::StrictTlsProbeResultPtr()));
++}
++
++void SechromiumStrictTlsSubresourceNotifier::OnProbeResult(
++    uint64_t page_generation,
++    const std::string& host,
++    network::mojom::StrictTlsProbeResultPtr result) {
++  if (page_generation != page_generation_) {
++    return;
++  }
++  pending_hosts_.erase(host);
++  if (!result) {
++    return;
++  }
++  hosts_.emplace(host, std::move(result));
++  ShowOrUpdateMessage();
++}
++
++void SechromiumStrictTlsSubresourceNotifier::ShowOrUpdateMessage() {
++  if (dismissed_on_page_ || hosts_.empty()) {
++    return;
++  }
++
++  std::vector<std::u16string> lines;
++  for (const auto& [host, result] : hosts_) {
++    lines.push_back(base::UTF8ToUTF16(
++        host + " (" +
++        sechromium::DescribeTlsParameters(result->version,
++                                          result->cipher_suite,
++                                          result->key_exchange_group) +
++        ")"));
++  }
++  const std::u16string description =
++      l10n_util::GetStringUTF16(
++          IDS_SECHROMIUM_STRICT_TLS_SUBRESOURCE_DESCRIPTION) +
++      u"\n" + base::JoinString(lines, u"\n");
++
++  if (message_) {
++    // The message is already showing; the Java model updates in place.
++    message_->SetDescription(description);
++    return;
++  }
++
++  message_ = std::make_unique<messages::MessageWrapper>(
++      messages::MessageIdentifier::SECHROMIUM_STRICT_TLS,
++      base::BindOnce(&SechromiumStrictTlsSubresourceNotifier::HandleAllow,
++                     base::Unretained(this)),
++      base::BindOnce(&SechromiumStrictTlsSubresourceNotifier::HandleDismiss,
++                     base::Unretained(this)));
++  message_->SetTitle(
++      l10n_util::GetStringUTF16(IDS_SECHROMIUM_STRICT_TLS_SUBRESOURCE_TITLE));
++  message_->SetDescription(description);
++  message_->SetDescriptionMaxLines(static_cast<int>(kMaxHosts) + 1);
++  message_->SetPrimaryButtonText(
++      l10n_util::GetStringUTF16(IDS_SECHROMIUM_STRICT_TLS_SUBRESOURCE_ALLOW));
++  message_->SetIconResourceId(
++      ResourceMapper::MapToJavaDrawableId(IDR_ANDROID_PERMISSION_WARNING));
++  // Stay visible long enough to read the list of servers.
++  message_->SetDuration(30000);
++  if (!messages::MessageDispatcherBridge::Get()->EnqueueMessage(
++          message_.get(), web_contents(),
++          messages::MessageScopeType::NAVIGATION,
++          messages::MessagePriority::kNormal)) {
++    // E.g. a WebContents without a window; try again on the next update.
++    message_.reset();
++  }
++}
++
++void SechromiumStrictTlsSubresourceNotifier::HandleAllow() {
++  PrefService* local_state = g_browser_process->local_state();
++  const base::Time now = base::Time::Now();
++  for (const auto& [host, result] : hosts_) {
++    sechromium::AddStrictTlsException(local_state, host, result->version,
++                                      result->cipher_suite,
++                                      result->key_exchange_group, now);
++  }
++
++  base::OnceClosure reload =
++      base::BindOnce(&ReloadIfAlive, web_contents()->GetWeakPtr());
++  SystemNetworkContextManager* manager =
++      g_browser_process->system_network_context_manager();
++  if (manager) {
++    manager->ssl_config_service_manager()->FlushSSLConfig(std::move(reload));
++  } else {
++    std::move(reload).Run();
++  }
++}
++
++void SechromiumStrictTlsSubresourceNotifier::HandleDismiss(
++    messages::DismissReason dismiss_reason) {
++  // Do not show the message again for this page once the user dismissed it
++  // or let it time out. Dismissals by navigation or by this class do not
++  // count; they may arrive after the next page committed.
++  if (dismiss_reason == messages::DismissReason::GESTURE ||
++      dismiss_reason == messages::DismissReason::TIMER ||
++      dismiss_reason == messages::DismissReason::CLOSE_BUTTON) {
++    dismissed_on_page_ = true;
++  }
++  message_.reset();
++}
++
++void SechromiumStrictTlsSubresourceNotifier::DismissMessage() {
++  if (message_) {
++    messages::MessageDispatcherBridge::Get()->DismissMessage(
++        message_.get(), messages::DismissReason::DISMISSED_BY_FEATURE);
++  }
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SechromiumStrictTlsSubresourceNotifier);
+diff --git a/chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.h b/chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.h
+new file mode 100644
+index 0000000..4c712d6
+--- /dev/null
++++ b/chrome/browser/ssl/sechromium_strict_tls_subresource_notifier.h
+@@ -0,0 +1,78 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_SUBRESOURCE_NOTIFIER_H_
++#define CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_SUBRESOURCE_NOTIFIER_H_
++
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++
++#include "base/memory/weak_ptr.h"
++#include "components/messages/android/message_enums.h"
++#include "components/messages/android/message_wrapper.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "services/network/public/mojom/ssl_config.mojom.h"
++
++class GURL;
++
++// Collects the servers whose subresources and subframes were blocked by the
++// strict TLS policy on the current page and offers, in an Android message, to
++// allow the protocols they offer for 30 days. Main frame failures are handled
++// by SechromiumStrictTlsNavigationThrottle with a full interstitial.
++class SechromiumStrictTlsSubresourceNotifier
++    : public content::WebContentsObserver,
++      public content::WebContentsUserData<
++          SechromiumStrictTlsSubresourceNotifier> {
++ public:
++  SechromiumStrictTlsSubresourceNotifier(
++      const SechromiumStrictTlsSubresourceNotifier&) = delete;
++  SechromiumStrictTlsSubresourceNotifier& operator=(
++      const SechromiumStrictTlsSubresourceNotifier&) = delete;
++  ~SechromiumStrictTlsSubresourceNotifier() override;
++
++  // content::WebContentsObserver:
++  void ResourceLoadComplete(
++      content::RenderFrameHost* render_frame_host,
++      const content::GlobalRequestID& request_id,
++      const GURL& original_url,
++      const blink::mojom::ResourceLoadInfo& resource_load_info) override;
++  void DidFinishNavigation(
++      content::NavigationHandle* navigation_handle) override;
++  void PrimaryPageChanged(content::Page& page) override;
++
++ private:
++  friend class content::WebContentsUserData<
++      SechromiumStrictTlsSubresourceNotifier>;
++
++  explicit SechromiumStrictTlsSubresourceNotifier(
++      content::WebContents* web_contents);
++
++  void OnBlocked(const GURL& url);
++  void OnProbeResult(uint64_t page_generation,
++                     const std::string& host,
++                     network::mojom::StrictTlsProbeResultPtr result);
++  void ShowOrUpdateMessage();
++  void HandleAllow();
++  void HandleDismiss(messages::DismissReason dismiss_reason);
++  void DismissMessage();
++
++  // Blocked hosts of the current primary page with the parameters they
++  // offered. Only hosts the network service has a probe result for are kept,
++  // so a renderer cannot inject hosts the user never connected to.
++  std::map<std::string, network::mojom::StrictTlsProbeResultPtr> hosts_;
++  std::set<std::string> pending_hosts_;
++  uint64_t page_generation_ = 0;
++  bool dismissed_on_page_ = false;
++  std::unique_ptr<messages::MessageWrapper> message_;
++
++  base::WeakPtrFactory<SechromiumStrictTlsSubresourceNotifier> weak_factory_{
++      this};
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++#endif  // CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_SUBRESOURCE_NOTIFIER_H_
+diff --git a/chrome/browser/ssl/ssl_config_service_manager.cc b/chrome/browser/ssl/ssl_config_service_manager.cc
+index f7deb25..95ae91d 100644
+--- a/chrome/browser/ssl/ssl_config_service_manager.cc
++++ b/chrome/browser/ssl/ssl_config_service_manager.cc
+@@ -6,10 +6,12 @@
+ #include <stdint.h>
+ 
+ #include <algorithm>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/barrier_closure.h"
+ #include "base/containers/extend.h"
+ #include "base/containers/to_vector.h"
+ #include "base/feature_list.h"
+@@ -18,6 +20,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "build/build_config.h"
++#include "chrome/browser/ssl/sechromium_strict_tls.h"
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
+@@ -27,12 +30,14 @@
+ #include "components/prefs/pref_member.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "mojo/public/cpp/bindings/remote_set.h"
+ #include "net/base/features.h"
+ #include "net/cert/cert_verifier.h"
+ #include "net/cert/x509_util.h"
+ #include "net/ssl/ssl_cipher_suite_names.h"
++#include "net/ssl/ssl_config.h"
+ #include "net/ssl/ssl_config_service.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
+ #include "services/network/public/mojom/ssl_config.mojom.h"
+@@ -123,7 +128,8 @@ std::vector<std::string> CanonicalizeHostnamePatterns(
+ 
+ }  // namespace
+ 
+-SSLConfigServiceManager::SSLConfigServiceManager(PrefService* local_state) {
++SSLConfigServiceManager::SSLConfigServiceManager(PrefService* local_state)
++    : local_state_(local_state) {
+   DCHECK(local_state);
+ 
+   PrefChangeRegistrar::NamedChangeCallback local_state_callback =
+@@ -151,6 +157,9 @@ SSLConfigServiceManager::SSLConfigServiceManager(PrefService* local_state) {
+   local_state_change_registrar_.Init(local_state);
+   local_state_change_registrar_.Add(prefs::kCipherSuiteBlacklist,
+                                     local_state_callback);
++  local_state_change_registrar_.Add(sechromium::kStrictTlsExceptionsPref,
++                                    local_state_callback);
++  ScheduleStrictTlsExceptionExpiry();
+ 
+   // Populate |disabled_cipher_suites_| with the initial pref value.
+   OnDisabledCipherSuitesChange(local_state);
+@@ -198,6 +207,7 @@ void SSLConfigServiceManager::RegisterPrefs(PrefRegistrySimple* registry) {
+   // in every Profile. Their value is only used if managed.
+   registry->RegisterStringPref(prefs::kPreferSlowKexAlgorithms, std::string());
+   registry->RegisterStringPref(prefs::kPreferSlowCiphers, std::string());
++  sechromium::RegisterStrictTlsLocalStatePrefs(registry);
+ }
+ 
+ void SSLConfigServiceManager::AddToNetworkContextParams(
+@@ -260,12 +270,59 @@ void SSLConfigServiceManager::FlushForTesting() {
+   ssl_config_client_set_.FlushForTesting();
+ }
+ 
++void SSLConfigServiceManager::FlushSSLConfig(base::OnceClosure done) {
++  base::RepeatingClosure barrier =
++      base::BarrierClosure(ssl_config_client_set_.size(), std::move(done));
++  for (const auto& client : ssl_config_client_set_) {
++    // Disconnected clients drop their reply; still count them as done.
++    client->Flush(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++        base::OnceClosure(barrier)));
++  }
++}
++
++void SSLConfigServiceManager::SendNewSSLConfig() {
++  network::mojom::SSLConfigPtr new_config = GetNewSSLConfig();
++  network::mojom::SSLConfig* raw_config = new_config.get();
++
++  for (const auto& client : ssl_config_client_set_) {
++    // Mojo calls consume all InterfacePtrs passed to them, so have to
++    // clone the config for each call.
++    client->OnSSLConfigUpdated(raw_config->Clone());
++  }
++}
++
++void SSLConfigServiceManager::ScheduleStrictTlsExceptionExpiry() {
++  strict_tls_expiry_timer_.Stop();
++  const base::Time now = base::Time::Now();
++  std::optional<base::Time> next_expiry;
++  for (const sechromium::StrictTlsException& exception :
++       sechromium::GetStrictTlsExceptions(local_state_, now)) {
++    if (!next_expiry || exception.expiry < *next_expiry) {
++      next_expiry = exception.expiry;
++    }
++  }
++  if (!next_expiry) {
++    return;
++  }
++  strict_tls_expiry_timer_.Start(
++      FROM_HERE, (*next_expiry - now) + base::Seconds(1),
++      base::BindOnce(
++          [](SSLConfigServiceManager* manager) {
++            manager->SendNewSSLConfig();
++            manager->ScheduleStrictTlsExceptionExpiry();
++          },
++          base::Unretained(this)));
++}
++
+ void SSLConfigServiceManager::OnPreferenceChanged(
+     PrefService* prefs,
+     const std::string& pref_name_in) {
+   DCHECK(prefs);
+   if (pref_name_in == prefs::kCipherSuiteBlacklist)
+     OnDisabledCipherSuitesChange(prefs);
++  if (pref_name_in == sechromium::kStrictTlsExceptionsPref) {
++    ScheduleStrictTlsExceptionExpiry();
++  }
+ 
+   network::mojom::SSLConfigPtr new_config = GetNewSSLConfig();
+   network::mojom::SSLConfig* raw_config = new_config.get();
+@@ -320,6 +377,19 @@ network::mojom::SSLConfigPtr SSLConfigServiceManager::GetNewSSLConfig() const {
+   ConfigureSSLComplianceSettings(key_exchange_compliance_,
+                                  tls13_cipher_compliance_, config.get());
+ 
++  // Sechromium strict TLS policy.
++  config->strict_tls = sechromium::IsStrictTlsEnabled();
++  if (config->strict_tls) {
++    for (const sechromium::StrictTlsException& exception :
++         sechromium::GetStrictTlsExceptions(local_state_,
++                                            base::Time::Now())) {
++      config->strict_tls_exceptions[exception.host] =
++          exception.version >= net::SSL_PROTOCOL_VERSION_TLS1_3
++              ? network::mojom::SSLVersion::kTLS13
++              : network::mojom::SSLVersion::kTLS12;
++    }
++  }
++
+   return config;
+ }
+ 
+diff --git a/chrome/browser/ssl/ssl_config_service_manager.h b/chrome/browser/ssl/ssl_config_service_manager.h
+index 79c9852..dd336de 100644
+--- a/chrome/browser/ssl/ssl_config_service_manager.h
++++ b/chrome/browser/ssl/ssl_config_service_manager.h
+@@ -5,6 +5,9 @@
+ #ifndef CHROME_BROWSER_SSL_SSL_CONFIG_SERVICE_MANAGER_H_
+ #define CHROME_BROWSER_SSL_SSL_CONFIG_SERVICE_MANAGER_H_
+ 
++#include "base/functional/callback_forward.h"
++#include "base/memory/raw_ptr.h"
++#include "base/timer/timer.h"
+ #include "components/prefs/pref_change_registrar.h"
+ #include "components/prefs/pref_member.h"
+ #include "mojo/public/cpp/bindings/remote_set.h"
+@@ -76,11 +79,21 @@ class SSLConfigServiceManager {
+   // Flushes all `SSLConfigClient` mojo pipes, to avoid races in tests.
+   void FlushForTesting();
+ 
++  // Sechromium: runs `done` once every network context has applied all SSL
++  // configuration updates sent so far (e.g. a new strict TLS exception).
++  void FlushSSLConfig(base::OnceClosure done);
++
+  private:
+   // Callback for preference changes.  This will post the changes to the IO
+   // thread with `SetNewSSLConfig`.
+   void OnPreferenceChanged(PrefService* prefs, const std::string& pref_name);
+ 
++  // Sechromium: pushes the current configuration to all network contexts.
++  void SendNewSSLConfig();
++  // Sechromium: re-pushes the configuration when the next strict TLS
++  // exception expires.
++  void ScheduleStrictTlsExceptionExpiry();
++
+   // Returns the current `SSLConfig` settings from preferences and other
+   // applicable data sources. Assumes `disabled_cipher_suites_` is up-to-date,
+   // but reads all other settings from live prefs.
+@@ -100,6 +113,10 @@ class SSLConfigServiceManager {
+ 
+   PrefChangeRegistrar local_state_change_registrar_;
+ 
++  // Sechromium strict TLS policy.
++  raw_ptr<PrefService> local_state_;
++  base::OneShotTimer strict_tls_expiry_timer_;
++
+   // The local_state prefs.
+   BooleanPrefMember rev_checking_enabled_;
+   BooleanPrefMember rev_checking_required_local_anchors_;
+diff --git a/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java b/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java
+index a09dc31..9127081 100644
+--- a/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java
++++ b/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java
+@@ -244,6 +244,8 @@ public class MessagesMetrics {
+                 return "EmailVerificationError";
+             case MessageIdentifier.EMAIL_VERIFICATION_LOADING:
+                 return "EmailVerificationLoading";
++            case MessageIdentifier.SECHROMIUM_STRICT_TLS:
++                return "SechromiumStrictTls";
+             default:
+                 return "Unknown";
+         }
+diff --git a/components/messages/android/message_enums.h b/components/messages/android/message_enums.h
+index a244065..70946f9 100644
+--- a/components/messages/android/message_enums.h
++++ b/components/messages/android/message_enums.h
+@@ -167,6 +167,7 @@ enum class MessageIdentifier {
+   RESURRECT_CHURNED_USERS = 81,
+   EMAIL_VERIFICATION_ERROR = 82,
+   EMAIL_VERIFICATION_LOADING = 83,
++  SECHROMIUM_STRICT_TLS = 84,
+   // Insert new values before this line.
+   COUNT
+ };

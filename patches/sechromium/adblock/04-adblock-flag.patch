@@ -1,0 +1,29 @@
+# Sechromium: chrome://flags entry for the built-in ad blocker.
+
+diff --git a/chrome/browser/about_flags.cc b/chrome/browser/about_flags.cc
+index 2b32757..733565d 100644
+--- a/chrome/browser/about_flags.cc
++++ b/chrome/browser/about_flags.cc
+@@ -207,6 +207,7 @@
+ #include "components/ui_devtools/switches.h"
+ #include "components/ungoogled/ungoogled_switches.h"
+ #include "chrome/browser/ssl/sechromium_strict_tls.h"
++#include "components/subresource_filter/core/browser/subresource_filter_features.h"
+ #include "components/universal_optout/features.h"
+ #include "components/variations/variations_switches.h"
+ #include "components/version_info/channel.h"
+diff --git a/chrome/browser/sechromium_flag_entries.h b/chrome/browser/sechromium_flag_entries.h
+index e5b08eb..4d7b9c8 100644
+--- a/chrome/browser/sechromium_flag_entries.h
++++ b/chrome/browser/sechromium_flag_entries.h
+@@ -14,4 +14,10 @@
+      "protocol; allowing it is remembered per server for 30 days. QUIC is "
+      "disabled while this is enabled. Sechromium flag.",
+      kOsAll, FEATURE_VALUE_TYPE(sechromium::kStrictTls)},
++    {"sechromium-adblock",
++     "Built-in ad and tracker blocker",
++     "Blocks ads and trackers on all sites with the bundled filter lists "
++     "(EasyList, EasyPrivacy, uBlock filters, Peter Lowe's list). Exceptions "
++     "for single sites: Site settings > Ads. Sechromium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(subresource_filter::kSechromiumAdBlock)},
+ #endif  // CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_

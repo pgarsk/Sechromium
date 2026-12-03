@@ -1,0 +1,125 @@
+Sechromium privacy, part 6: deterministic per-site Web Audio noise.
+
+Adds the runtime feature FingerprintingAudioNoise (status stable, so
+blink::features::kFingerprintingAudioNoise is enabled by default and can be
+disabled with --disable-features). Every OfflineAudioContext rendering
+result is multiplied by a per-site, per-session gain in [0.9999, 0.99999]
+(below 0.001 dB, inaudible) before script can see it, so getChannelData()
+and copyFromChannel() return farbled samples via both the startRendering()
+promise and the complete event. AnalyserNode.getFloatTimeDomainData() gets
+the same gain and getFloatFrequencyData() the matching dB offset, applied
+only to the values actually written. The byte variants are quantised to 8
+bits and left alone.
+
+diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
+index 4bc4b15..97c12ff 100644
+--- a/third_party/blink/renderer/modules/webaudio/analyser_node.cc
++++ b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
+@@ -25,10 +25,14 @@
+ 
+ #include "third_party/blink/renderer/modules/webaudio/analyser_node.h"
+ 
++#include <algorithm>
++
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_analyser_options.h"
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
+ #include "third_party/blink/renderer/modules/webaudio/analyser_handler.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_graph_tracer.h"
+ #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ 
+ namespace blink {
+ 
+@@ -126,6 +130,15 @@ double AnalyserNode::smoothingTimeConstant() const {
+ void AnalyserNode::getFloatFrequencyData(NotShared<DOMFloat32Array> array) {
+   GetAnalyserHandler().GetFloatFrequencyData(array.Get(),
+                                              context()->currentTime());
++  // Sechromium: deterministic per-site audio fingerprinting noise on the
++  // values written above.
++  if (RuntimeEnabledFeatures::FingerprintingAudioNoiseEnabled()) {
++    base::span<float> data = array->AsSpan();
++    FingerprintingNoise::PerturbAudioDecibels(
++        FingerprintingSeedFor(GetExecutionContext(),
++                              FingerprintingNoiseDomain::kAudio),
++        data.first(std::min<size_t>(data.size(), frequencyBinCount())));
++  }
+ }
+ 
+ void AnalyserNode::getByteFrequencyData(NotShared<DOMUint8Array> array) {
+@@ -135,6 +148,15 @@ void AnalyserNode::getByteFrequencyData(NotShared<DOMUint8Array> array) {
+ 
+ void AnalyserNode::getFloatTimeDomainData(NotShared<DOMFloat32Array> array) {
+   GetAnalyserHandler().GetFloatTimeDomainData(array.Get());
++  // Sechromium: deterministic per-site audio fingerprinting noise on the
++  // values written above.
++  if (RuntimeEnabledFeatures::FingerprintingAudioNoiseEnabled()) {
++    base::span<float> data = array->AsSpan();
++    FingerprintingNoise::PerturbAudioSamples(
++        FingerprintingSeedFor(GetExecutionContext(),
++                              FingerprintingNoiseDomain::kAudio),
++        data.first(std::min<size_t>(data.size(), fftSize())));
++  }
+ }
+ 
+ void AnalyserNode::getByteTimeDomainData(NotShared<DOMUint8Array> array) {
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+index 3200c45..6c279ef 100644
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -37,7 +37,9 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_union_audiocontextrendersizecategory_unsignedlong.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/modules/webaudio/audio_buffer.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_listener.h"
+ #include "third_party/blink/renderer/modules/webaudio/deferred_task_handler.h"
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_completion_event.h"
+@@ -49,6 +51,7 @@
+ #include "third_party/blink/renderer/platform/bindings/script_state.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/math_extras.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+@@ -577,6 +580,21 @@ void OfflineAudioContext::OnChunkRendered() {
+   Member<AudioBuffer> rendered_buffer = pending_render_targets_.front();
+ 
+   CHECK(rendered_buffer);
++
++  // Sechromium: deterministic per-site audio fingerprinting noise, applied
++  // before script can observe the rendered buffer (via the promise or the
++  // complete event; getChannelData() and copyFromChannel() both read it).
++  if (RuntimeEnabledFeatures::FingerprintingAudioNoiseEnabled()) {
++    const uint64_t seed = FingerprintingSeedFor(
++        GetExecutionContext(), FingerprintingNoiseDomain::kAudio);
++    for (unsigned i = 0; i < rendered_buffer->numberOfChannels(); ++i) {
++      NotShared<DOMFloat32Array> channel = rendered_buffer->getChannelData(i);
++      if (!channel.IsNull()) {
++        FingerprintingNoise::PerturbAudioSamples(seed, channel->AsSpan());
++      }
++    }
++  }
++
+   // Keep the target queued across `Resolve()` so synchronous thenable getters
+   // can enqueue more chunks without starting a duplicate render.
+   resolver->Resolve(rendered_buffer.Get());
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 4c7551d..b22b154 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3267,6 +3267,12 @@
+       name: "FirstLetterParagraphOffsets",
+       status: "stable",
+     },
++    {
++      // Sechromium: deterministic per-site noise in OfflineAudioContext
++      // rendering results and AnalyserNode float data.
++      name: "FingerprintingAudioNoise",
++      status: "stable",
++    },
+     {
+       // https://github.com/w3c/csswg-drafts/issues/13926
+       name: "FirstLineAndLetterExcludeInputTextarea",

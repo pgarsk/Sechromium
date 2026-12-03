@@ -1,0 +1,63 @@
+Sechromium privacy, part 1: block JavaScript by default (NoScript-like).
+
+The JAVASCRIPT content setting is registered with CONTENT_SETTING_BLOCK as
+its factory default. Sites are allowed one by one through Page Info or
+Site settings > JavaScript (per-site ALLOW exceptions); the category toggle
+still changes the default, and the DefaultJavaScriptSetting /
+JavaScriptAllowedForUrls / JavaScriptBlockedForUrls policies still override
+it. The setting stays INHERIT_IN_INCOGNITO (sites allowed in the regular
+profile are allowed in incognito; exceptions made in incognito die with it).
+Internal pages keep running script: chrome://, chrome-untrusted://,
+devtools:// and extension schemes are allowlisted by the registry, the
+Android NTP is native UI, and net error pages / committed security
+interstitials (chrome-error://chromewebdata/) always commit with the default
+RendererContentSettings (allow_script=true) in
+RenderFrameImpl::CommitFailedNavigation(). Page Info only listed settings
+that differ from the factory default; it now also lists JavaScript whenever
+script was blocked on the current page, so the Android Page Info
+"Permissions" row reads "JavaScript blocked" and leads to the per-site
+toggle (reload the page after allowing).
+
+diff --git a/components/content_settings/core/browser/content_settings_registry.cc b/components/content_settings/core/browser/content_settings_registry.cc
+index fe3eded..0783b56 100644
+--- a/components/content_settings/core/browser/content_settings_registry.cc
++++ b/components/content_settings/core/browser/content_settings_registry.cc
+@@ -110,7 +110,14 @@ void ContentSettingsRegistry::Init() {
+            ContentSettingsInfo::INHERIT_IN_INCOGNITO,
+            PermissionSettingsInfo::EXCEPTIONS_ON_SECURE_AND_INSECURE_ORIGINS);
+ 
+-  Register(ContentSettingsType::JAVASCRIPT, "javascript", CONTENT_SETTING_ALLOW,
++  // Sechromium: JavaScript is blocked by default (NoScript-like). Sites are
++  // allowed individually via Page Info / Site settings exceptions. Internal
++  // pages keep working: chrome://, chrome-untrusted://, devtools and extension
++  // schemes are allowlisted below, and error pages / committed security
++  // interstitials (chrome-error://chromewebdata/) always get the default
++  // RendererContentSettings (allow_script=true) in
++  // RenderFrameImpl::CommitFailedNavigation().
++  Register(ContentSettingsType::JAVASCRIPT, "javascript", CONTENT_SETTING_BLOCK,
+            WebsiteSettingsInfo::SYNCABLE,
+            /*allowlisted_primary_schemes=*/
+            {kChromeUIScheme, kChromeDevToolsScheme, kExtensionScheme,
+diff --git a/components/page_info/page_info.cc b/components/page_info/page_info.cc
+index dc31f82..cfaa166 100644
+--- a/components/page_info/page_info.cc
++++ b/components/page_info/page_info.cc
+@@ -1597,6 +1597,18 @@
+   // TODO(crbug.com/40064079): Filter out FPS related STORAGE_ACCESS
+   // permissions.
+ 
++  // Sechromium: JavaScript is blocked by default, so the factory-default check
++  // below would hide the JavaScript entry. Always offer it when script was
++  // blocked on the current page, so that the user can allow JavaScript for
++  // this site directly from Page Info.
++  if (info.type == ContentSettingsType::JAVASCRIPT) {
++    content_settings::PageSpecificContentSettings* pscs =
++        GetPageSpecificContentSettings();
++    if (pscs && pscs->IsContentBlocked(ContentSettingsType::JAVASCRIPT)) {
++      return true;
++    }
++  }
++
+   // ---
+   // Note: Put type-specific extra checks above this line.
+   // ---
