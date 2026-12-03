@@ -22,6 +22,11 @@ chmod 600 "$OUT_DIR/args.gn"
 log "gn gen $OUT_DIR"
 (cd "$SRC_DIR" && gn gen "$OUT_DIR")
 
+log "filter lists"
+# Downloads the filter lists and converts them into the bundled ruleset
+# (needs network access; the result depends on the day of the build).
+"$REPO_DIR/scripts/build-filterlists.sh" "$SRC_DIR" "$OUT_DIR"
+
 log "ninja chrome_public_apk"
 (cd "$SRC_DIR" && autoninja -C "$OUT_DIR" chrome_public_apk)
 

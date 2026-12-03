@@ -1,0 +1,66 @@
+Sechromium privacy, part 2: turn the protective ungoogled-chromium/Bromite
+fingerprinting features on by default and send Global Privacy Control.
+
+- Runtime features FingerprintingClientRectsNoise,
+  FingerprintingCanvasMeasureTextNoise and FingerprintingCanvasImageDataNoise
+  get status "stable", so the generated base::Features
+  blink::features::kFingerprinting* are enabled by default and
+  --disable-features=<Name> (or a FEATURE_VALUE_TYPE flag entry) turns them
+  off again. The old --fingerprinting-* switches can only enable; see the
+  notes for the chrome://flags entries that replace them.
+- ReducedSystemInfo (low-entropy UA client hints, unified platform) and
+  SpoofWebGLInfo (UNMASKED_VENDOR/RENDERER_WEBGL report " " unless another
+  value is chosen in chrome://flags#spoof-webgl-info) are enabled by default;
+  their existing chrome://flags entries keep working.
+- GlobalPrivacyControlForce gets status "stable": every request carries
+  "Sec-GPC: 1" and navigator.globalPrivacyControl is true
+  (chrome://flags#enable-global-privacy-control can disable it). DNT is left
+  off: it is deprecated and only adds entropy.
+Third-party cookie blocking is already the default through ungoogled's
+inox-patchset/0006-modify-default-prefs.patch (kCookieControlsMode =
+kBlockThirdParty). The canvas image data noise itself is replaced by part 4.
+
+diff --git a/third_party/blink/common/features.cc b/third_party/blink/common/features.cc
+index dc9cdd5..7703866 100644
+--- a/third_party/blink/common/features.cc
++++ b/third_party/blink/common/features.cc
+@@ -20,9 +20,9 @@
+ namespace blink::features {
+ 
+ BASE_FEATURE(kDisableLinkDrag, "DisableLinkDrag", base::FEATURE_DISABLED_BY_DEFAULT);
+-BASE_FEATURE(kReducedSystemInfo, "ReducedSystemInfo", base::FEATURE_DISABLED_BY_DEFAULT);
++BASE_FEATURE(kReducedSystemInfo, "ReducedSystemInfo", base::FEATURE_ENABLED_BY_DEFAULT);
+ BASE_FEATURE(kRemoveClientHints, "RemoveClientHints", base::FEATURE_DISABLED_BY_DEFAULT);
+-BASE_FEATURE(kSpoofWebGLInfo, "SpoofWebGLInfo", base::FEATURE_DISABLED_BY_DEFAULT);
++BASE_FEATURE(kSpoofWebGLInfo, "SpoofWebGLInfo", base::FEATURE_ENABLED_BY_DEFAULT);
+ const char kSpoofWebGLRenderer[] = "renderer";
+ const char kSpoofWebGLVendor[] = "vendor";
+ const base::FeatureParam<std::string> kSpoofWebGLRendererParam{&kSpoofWebGLInfo, kSpoofWebGLRenderer, " "};
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 0168218..1d83710 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3305,12 +3305,15 @@
+     },
+     {
+       name: "FingerprintingClientRectsNoise",
++      status: "stable",
+     },
+     {
+       name: "FingerprintingCanvasMeasureTextNoise",
++      status: "stable",
+     },
+     {
+       name: "FingerprintingCanvasImageDataNoise",
++      status: "stable",
+     },
+     {
+       name: "Fledge",
+@@ -3683,6 +3686,7 @@
+     },
+     {
+       name: "GlobalPrivacyControlForce",
++      status: "stable",
+     },
+     {
+       name: "GraphemeClusterBoundsCheck",

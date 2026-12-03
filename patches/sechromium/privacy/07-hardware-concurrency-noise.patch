@@ -1,0 +1,54 @@
+Sechromium privacy, part 7: deterministic per-site navigator.hardwareConcurrency.
+
+Adds the runtime feature FingerprintingHardwareConcurrencyNoise (status
+stable, so blink::features::kFingerprintingHardwareConcurrencyNoise is
+enabled by default and can be disabled with --disable-features). When on,
+navigator.hardwareConcurrency (windows and workers) reports a seeded value in
+[2, real core count] that is stable per site and session, instead of the
+real count or ReducedSystemInfo's constant 2. When off, the previous
+behaviour (ReducedSystemInfo => 2) applies.
+
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index d1f2628..44335b5 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -8,6 +8,7 @@
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+@@ -85,6 +86,15 @@ void NavigatorBase::Trace(Visitor* visitor) const {
+ }
+ 
+ unsigned int NavigatorBase::hardwareConcurrency() const {
++  // Sechromium: report a deterministic per-site value in [2, real value]
++  // instead of a constant, so that this attribute does not link sites. Takes
++  // precedence over ReducedSystemInfo's constant 2.
++  if (RuntimeEnabledFeatures::FingerprintingHardwareConcurrencyNoiseEnabled()) {
++    return FingerprintingNoise::HardwareConcurrency(
++        FingerprintingSeedFor(GetExecutionContext(),
++                              FingerprintingNoiseDomain::kHardwareConcurrency),
++        NavigatorConcurrentHardware::hardwareConcurrency());
++  }
+   if (base::FeatureList::IsEnabled(blink::features::kReducedSystemInfo))
+     return 2;
+   unsigned int hardware_concurrency =
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index b22b154..2c2bfcc 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3283,6 +3283,11 @@
+       // remove if that goes well. crbug.com/41362700
+       name: "FirstLineTextMetrics",
+     },
++    {
++      // Sechromium: deterministic per-site navigator.hardwareConcurrency.
++      name: "FingerprintingHardwareConcurrencyNoise",
++      status: "stable",
++    },
+     // When enabled, HTMLFormControlElement::IsReadOnly() returns false for
+     // types that don't support readonly.
+     {

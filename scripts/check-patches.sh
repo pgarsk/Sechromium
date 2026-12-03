@@ -43,7 +43,19 @@ tree="$CHECK_DIR/tree"
 rm -rf "$tree"
 mkdir -p "$tree"
 log "extracting $(wc -l <"$list") files"
-tar -xJf "$tarball" -C "$tree" --strip-components=1 -T "$list"
+# The lite tarball lacks some Android-only files; tar reports them as
+# missing and they are fetched from Chromium's git at the same tag below.
+tar -xJf "$tarball" -C "$tree" --strip-components=1 -T "$list" 2>"$CHECK_DIR/tar.err" ||
+  ! grep -v 'Not found in archive\|Exiting with failure status' "$CHECK_DIR/tar.err" >&2 ||
+  die "tar failed"
+sed "s#^chromium-$CHROMIUM_VERSION/##" "$list" | while IFS= read -r f; do
+  [[ -e "$tree/$f" ]] && continue
+  echo "fetching $f (not in the tarball)" >&2
+  mkdir -p "$tree/$(dirname "$f")"
+  curl -fsSL --retry 3 \
+    "https://chromium.googlesource.com/chromium/src/+/refs/tags/$CHROMIUM_VERSION/$f?format=TEXT" |
+    base64 -d >"$tree/$f" || die "cannot fetch $f"
+done
 
 log "ungoogled-chromium patches"
 python3 "$UNGOOGLED_DIR/utils/patches.py" apply "$tree" "$UNGOOGLED_DIR/patches"

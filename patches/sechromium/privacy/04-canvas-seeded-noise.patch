@@ -1,0 +1,222 @@
+Sechromium privacy, part 4: deterministic per-site canvas noise.
+
+Replaces Bromite's canvas image data noise (random per call, at most 10
+pixels bisected towards the top-left corner, lost on transparent pixels,
+written into the shared canvas snapshot inside ImageEncoder::Encode() and
+missing the idle-encoded toBlob() path) with the seeded noise of part 3,
+still gated by the FingerprintingCanvasImageDataNoise runtime feature:
+- getImageData(): noise on the returned ImageData, positions in canvas
+  coordinates (sx, sy), so sub-rectangles agree with full reads;
+- toDataURL() (2D and WebGL canvases): ImageDataBuffer::
+  ApplyFingerprintingNoise() perturbs a private copy of the pixels;
+- toBlob() / OffscreenCanvas.convertToBlob(): CanvasAsyncBlobCreator encodes
+  a noised private copy on every path (idle, worker pool, worker thread).
+The same site gets the same output for the same drawing for the whole
+session; other sites and other sessions get different output. The hook in
+ImageEncoder::Encode() is removed, so DevTools, accessibility, clipboard and
+image replacement encodings are no longer modified.
+
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+index 5561714..8edd4e0 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -14,6 +14,7 @@
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
+ #include "third_party/blink/renderer/core/fileapi/blob.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h"
+ #include "third_party/blink/renderer/platform/graphics/image_data_buffer.h"
+@@ -21,6 +22,7 @@
+ #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread_scheduler.h"
+@@ -212,6 +214,31 @@ CanvasAsyncBlobCreator::CanvasAsyncBlobCreator(
+     if (skia_image_->peekPixels(&src_data_)) {
+       static_bitmap_image_loaded_ = true;
+ 
++      // Sechromium: deterministic per-site canvas fingerprinting noise,
++      // applied to a private copy so that the canvas itself is not modified.
++      // All encoding paths (idle, worker thread and in-thread) read
++      // `skia_image_` / `src_data_`, so this covers toBlob() and
++      // OffscreenCanvas.convertToBlob().
++      if (RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled() &&
++          (src_data_.colorType() == kRGBA_8888_SkColorType ||
++           src_data_.colorType() == kBGRA_8888_SkColorType)) {
++        SkBitmap noised_bitmap;
++        if (noised_bitmap.tryAllocPixels(src_data_.info()) &&
++            noised_bitmap.writePixels(src_data_, 0, 0)) {
++          FingerprintingNoise::PerturbPixmap(
++              FingerprintingSeedFor(context,
++                                    FingerprintingNoiseDomain::kCanvas),
++              noised_bitmap.pixmap(), 0, 0);
++          noised_bitmap.setImmutable();
++          sk_sp<SkImage> noised_image = noised_bitmap.asImage();
++          SkPixmap noised_pixmap;
++          if (noised_image && noised_image->peekPixels(&noised_pixmap)) {
++            skia_image_ = std::move(noised_image);
++            src_data_ = noised_pixmap;
++          }
++        }
++      }
++
+       // Ensure that the size of the to-be-encoded-image does not pass the
+       // maximum size supported by the encoders.
+       int max_dimension = ImageEncoder::MaxDimension(mime_type_);
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+index 5d9d963..66b60f2 100644
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -69,6 +69,7 @@
+ #include "third_party/blink/renderer/core/dom/element.h"
+ #include "third_party/blink/renderer/core/dom/element_traversal.h"
+ #include "third_party/blink/renderer/core/event_type_names.h"
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
+ #include "third_party/blink/renderer/core/fileapi/file.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+@@ -1443,6 +1444,12 @@ String HTMLCanvasElement::ToDataURLInternal(
+     if (!data_buffer)
+       return String("data:,");
+ 
++    // Sechromium: deterministic per-site canvas fingerprinting noise.
++    if (RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
++      data_buffer->ApplyFingerprintingNoise(FingerprintingSeedFor(
++          GetExecutionContext(), FingerprintingNoiseDomain::kCanvas));
++    }
++
+     String data_url = data_buffer->ToDataURL(encoding_mime_type, quality);
+     base::TimeDelta elapsed_time = base::TimeTicks::Now() - start_time;
+     float sqrt_pixels =
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+index 2b284e5..2d8c64d 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -62,6 +62,7 @@
+ #include "third_party/blink/renderer/core/dom/element.h"
+ #include "third_party/blink/renderer/core/dom/events/event.h"
+ #include "third_party/blink/renderer/core/dom/node.h"
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
+ #include "third_party/blink/renderer/core/frame/web_feature.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_font_cache.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_performance_monitor.h"
+@@ -938,8 +939,14 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
+     }
+-    if (read_pixels_successful && RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
+-      StaticBitmapImage::ShuffleSubchannelColorData(image_data_pixmap.addr(), image_data_pixmap.info());
++    // Sechromium: deterministic per-site canvas fingerprinting noise. Noise
++    // positions are canvas coordinates, so they match toDataURL()/toBlob().
++    if (read_pixels_successful &&
++        RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
++      FingerprintingNoise::PerturbPixmap(
++          FingerprintingSeedFor(GetTopExecutionContext(),
++                                FingerprintingNoiseDomain::kCanvas),
++          image_data_pixmap, sx, sy);
+     }
+   }
+ 
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+index c455a34..7ac3fcb 100644
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -35,6 +35,7 @@
+ #include "base/compiler_specific.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
++#include "third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h"
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+@@ -142,6 +143,28 @@ base::span<const uint8_t> ImageDataBuffer::PixelData() const {
+   return gfx::SkPixmapToSpan(pixmap_);
+ }
+ 
++void ImageDataBuffer::ApplyFingerprintingNoise(uint64_t seed) {
++  DCHECK(is_valid_);
++  const SkColorType color_type = pixmap_.colorType();
++  if (color_type != kRGBA_8888_SkColorType &&
++      color_type != kBGRA_8888_SkColorType) {
++    return;
++  }
++  const size_t size = pixmap_.computeByteSize();
++  if (!pixmap_.addr() || size == 0 || SkImageInfo::ByteSizeOverflowed(size)) {
++    return;
++  }
++  // `pixmap_` may point into a shared, immutable image (e.g. the canvas
++  // snapshot), so perturb a private copy.
++  sk_sp<SkData> data = SkData::MakeWithCopy(pixmap_.addr(), size);
++  const SkPixmap noised_pixmap(pixmap_.info(), data->writable_data(),
++                               pixmap_.rowBytes());
++  FingerprintingNoise::PerturbPixmap(seed, noised_pixmap, 0, 0);
++  noised_pixels_ = std::move(data);
++  pixmap_ = noised_pixmap;
++  retained_image_.reset();
++}
++
+ bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
+                                   const double& quality,
+                                   Vector<unsigned char>* encoded_image) const {
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.h b/third_party/blink/renderer/platform/graphics/image_data_buffer.h
+index 7788473..c16b333 100644
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.h
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.h
+@@ -38,6 +38,7 @@
+ #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ #include "third_party/blink/renderer/platform/wtf/vector.h"
++#include "third_party/skia/include/core/SkData.h"
+ #include "third_party/skia/include/core/SkPixmap.h"
+ #include "third_party/skia/include/core/SkRefCnt.h"
+ 
+@@ -59,6 +60,11 @@ class PLATFORM_EXPORT ImageDataBuffer {
+ 
+   base::span<const uint8_t> PixelData() const;
+ 
++  // Sechromium: replaces the pixels with a private copy carrying deterministic
++  // fingerprinting noise derived from `seed` (see FingerprintingNoise). The
++  // source image is never modified.
++  void ApplyFingerprintingNoise(uint64_t seed);
++
+  private:
+   ImageDataBuffer(const SkPixmap&);
+   ImageDataBuffer(scoped_refptr<StaticBitmapImage>);
+@@ -66,6 +72,8 @@ class PLATFORM_EXPORT ImageDataBuffer {
+   bool IsValid() { return is_valid_; }  // Only used by Create()
+ 
+   sk_sp<SkImage> retained_image_;
++  // Owns the pixels after ApplyFingerprintingNoise().
++  sk_sp<SkData> noised_pixels_;
+   SkPixmap pixmap_;
+   bool is_valid_ = false;
+ };
+diff --git a/third_party/blink/renderer/platform/image-encoders/image_encoder.cc b/third_party/blink/renderer/platform/image-encoders/image_encoder.cc
+index 7534764..53b306f 100644
+--- a/third_party/blink/renderer/platform/image-encoders/image_encoder.cc
++++ b/third_party/blink/renderer/platform/image-encoders/image_encoder.cc
+@@ -13,8 +13,6 @@
+ #include <stdio.h>  // Needed by jpeglib.h
+ 
+ #include "jpeglib.h"  // for JPEG_MAX_DIMENSION
+-#include "third_party/blink/renderer/platform/graphics/static_bitmap_image.h"
+-#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/libwebp/src/src/webp/encode.h"  // for WEBP_MAX_DIMENSION
+ 
+ namespace blink {
+@@ -46,10 +44,6 @@ bool ImageEncoder::Encode(Vector<unsigned char>* dst,
+                           const SkPixmap& src,
+                           ImageEncodingMimeType mime_type,
+                           double quality) {
+-  if (RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
+-    // shuffle subchannel color data within the pixmap
+-    StaticBitmapImage::ShuffleSubchannelColorData(src.writable_addr(), src.info());
+-  }
+   switch (mime_type) {
+     case kMimeTypeJpeg: {
+       SkJpegEncoder::Options options;

@@ -5,6 +5,8 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 | Bereich | Patches | Schalter |
 |---|---|---|
 | Strikte TLS-Richtlinie | `tls/01…03` | `chrome://flags/#sechromium-strict-tls` (Standard: an) |
+| Werbe- und Trackerblocker | `adblock/01…04` | `chrome://flags/#sechromium-adblock` (Standard: an); pro Seite: Website-Einstellungen › Werbung |
+| Branding, Seiteninfo (TLS + Post-Quanten) | `android/01…02` | – |
 <!-- SECHROMIUM:FEATURE-TABLE -->
 
 ## Strikte TLS-Richtlinie
@@ -37,5 +39,33 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 ### Wichtige Dateien
 
 `net/socket/ssl_connect_job.cc`, `net/socket/ssl_client_socket_impl.cc`, `services/network/network_context.cc`, `chrome/browser/ssl/sechromium_strict_tls*.{h,cc}`, `chrome/browser/ssl/ssl_config_service_manager.cc`, `chrome/app/sechromium_strings.grdp`.
+
+## Werbe- und Trackerblocker
+
+Nativ über Chromiums `subresource_filter`, nicht über uBlock Origin: Android-Chromium hat keine Erweiterungen.
+
+- **Aktivierung:** Das Feature `SechromiumAdBlock` aktiviert das Blockieren auf allen http(s)-Seiten. Upstream fügt den Throttle ohne Safe Browsing gar nicht erst hinzu (`safe_browsing_mode=0`). Der Patch fügt ihn trotzdem ein. Better-Ads-Meldungen, das „Aufdringliche Werbung blockiert“-Banner und die Liste aktivierter Seiten in den Prefs entfallen. Googles Ruleset-Komponente wird nicht registriert.
+- **Filterlisten:** `scripts/build-filterlists.sh` lädt die Listen aus `filters/lists.txt` beim Build herunter (nur https). Dazu gehören EasyList, EasyPrivacy, die uBlock-Listen und Peter Lowe. Ein Präprozessor löst uBO-Bedingungen und -Includes auf. Regeln, deren Bedeutung sich nicht abbilden lässt, werden verworfen statt verbreitert. `ruleset_converter` (Host-Build) erzeugt daraus das Ruleset, das brotli-komprimiert in `resources.pak` landet. Indiziert wird es nur, wenn sich die Version ändert. Liefert die Konvertierung weniger als 10 000 Regeln, bricht der Build ab.
+- **Pro Seite:** Die vorhandene Einstellung „Werbung“ (`ContentSettingsType::ADS`) dient als Ausschalter. Seiteninfo und Website-Einstellungen bieten sie auf jeder Seite an.
+- **Grenzen:**
+  - Nur Netzwerkregeln: keine kosmetischen Filter, Scriptlets, Redirects, `removeparam`, `csp` oder Regex-Regeln.
+  - Navigationen und Popups werden nicht blockiert.
+  - Anfragen von Service Workern und Shared Workern sowie Anfragen des Browser-Prozesses werden nicht gefiltert.
+  - Nach Installation oder Update laden Seiten einige Sekunden ungefiltert, bis die Indizierung fertig ist.
+  - Builds sind nicht reproduzierbar, weil sich die Listen täglich ändern. `SOURCES.txt` hält Version und Quellen fest.
+- **Lizenzen:** EasyList/EasyPrivacy (GPLv3 / CC BY-SA 3.0), uBlock-Listen (GPLv3), Peter Lowe (eigene Bedingungen). Die Third-Party-Notices der APK müssen sie nennen. Das ist noch offen.
+
+## Android: Branding und Seiteninfo
+
+- Paketname `org.sechromium.browser`, App-Name „Sechromium“. Icons sind unverändert. Sechromium lässt sich neben anderen Chromium-Builds installieren.
+- In der Seiteninfo stehen unter „Verbindung“ TLS-Version, Cipher, Gruppe und „Post-Quanten-Schlüsselaustausch: ja (X25519MLKEM768)/nein“. Das gilt auch für sichere Seiten, bei denen Android sonst keine Details zeigt.
+- Post-Quanten ist in Chromium 158 Standard (`kDefaultSSLSupportedGroups`, X25519MLKEM768 zuerst, auch für QUIC). Verwirft eine Middlebox den größeren ClientHello, gibt es keinen automatischen Retry ohne PQ.
+
+## Build-Risiken
+
+- `safe_browsing_mode=0` wurde upstream nie für Android gebaut, ungoogled setzt es aber voraus. Das ist das wahrscheinlichste Compile-Problem.
+- Die ungoogled-Patches sind auf Android ungetestet.
+- `domain_substitution.list` erfasst keine Android-spezifischen Dateien. Dort bleiben Google-Domains im Quelltext.
+- Der Ruleset-Konverter wird aus dem Android-Out-Verzeichnis für den Host gebaut. Schlägt das fehl, baut man ihn in einem eigenen Linux-Out-Verzeichnis und übergibt ihn mit `--converter`.
 
 <!-- SECHROMIUM:FEATURE-SECTIONS -->
