@@ -1420,7 +1420,7 @@ index fa80301..bd4d150 100644
   private:
    mojo::Receiver<network::mojom::SSLConfigClient> receiver_{this};
 diff --git a/chrome/browser/ssl/ssl_config_service_manager.cc b/chrome/browser/ssl/ssl_config_service_manager.cc
-index f7deb25..f6acc3d 100644
+index f7deb25..83e93c2 100644
 --- a/chrome/browser/ssl/ssl_config_service_manager.cc
 +++ b/chrome/browser/ssl/ssl_config_service_manager.cc
 @@ -6,10 +6,12 @@
@@ -1557,8 +1557,8 @@ index f7deb25..f6acc3d 100644
 +    for (const sechromium::StrictTlsException& exception :
 +         sechromium::GetStrictTlsExceptions(local_state_,
 +                                            base::Time::Now())) {
-+      // The network service also checks `expiry` on every connection, so an
-+      // exception ends on time even if this config is not resent then.
++      // The network service also checks `expiry` for every new handshake and
++      // every cross-host HTTP/2 pooling decision.
 +      config->strict_tls_exceptions[exception.host] =
 +          network::mojom::StrictTlsHostException::New(
 +              exception.version >= net::SSL_PROTOCOL_VERSION_TLS1_3
@@ -1572,7 +1572,7 @@ index f7deb25..f6acc3d 100644
  }
  
 diff --git a/chrome/browser/ssl/ssl_config_service_manager.h b/chrome/browser/ssl/ssl_config_service_manager.h
-index 79c9852..a3639bf 100644
+index 79c9852..82efda5 100644
 --- a/chrome/browser/ssl/ssl_config_service_manager.h
 +++ b/chrome/browser/ssl/ssl_config_service_manager.h
 @@ -5,6 +5,9 @@
@@ -1613,9 +1613,9 @@ index 79c9852..a3639bf 100644
  
 +  // Sechromium strict TLS policy.
 +  raw_ptr<PrefService> local_state_;
-+  // Removes expired exceptions from the config sent to the network service.
-+  // Enforcement does not depend on it: the network service checks each
-+  // exception's expiry itself.
++  // Resends the config without expired exceptions. New connections never use
++  // an expired exception (the network service checks the expiry), but sockets
++  // and HTTP/2 sessions opened under it are only closed by this resend.
 +  base::WallClockTimer strict_tls_expiry_timer_;
 +
    // The local_state prefs.
