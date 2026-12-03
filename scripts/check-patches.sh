@@ -27,13 +27,17 @@ expected="$(curl -fsSL --retry 3 "$base_url/$name.hashes" | awk '$1 == "sha256" 
 [[ -n "$expected" ]] || die "no sha256 in $name.hashes"
 echo "$expected  $tarball" | sha256sum -c --quiet || die "checksum mismatch for $name"
 
-# Files the patches modify or delete (created files are not in the tarball).
+# Files the patches modify or delete. Files that an earlier patch creates
+# (and a later one modifies) are not in the tarball.
 list="$CHECK_DIR/files.txt"
+{ created_files "$UNGOOGLED_DIR/patches"; created_files "$REPO_DIR/patches"; } |
+  sort -u >"$CHECK_DIR/created.txt"
 for dir in "$UNGOOGLED_DIR/patches" "$REPO_DIR/patches"; do
   grep -v '^#' "$dir/series" | sed '/^[[:space:]]*$/d' | while IFS= read -r p; do
     sed -n 's#^--- a/\([^[:space:]]*\).*#\1#p' "$dir/$p"
   done
-done | sort -u | sed "s#^#chromium-$CHROMIUM_VERSION/#" >"$list"
+done | sort -u | comm -23 - "$CHECK_DIR/created.txt" |
+  sed "s#^#chromium-$CHROMIUM_VERSION/#" >"$list"
 
 tree="$CHECK_DIR/tree"
 rm -rf "$tree"

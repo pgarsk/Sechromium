@@ -39,7 +39,7 @@ jobs:
       WORK_DIR: ${{ vars.SECHROMIUM_WORK_DIR || format('{0}/../sechromium-work', github.workspace) }}
       SECHROMIUM_VERSION: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Check signing secrets
         env:
