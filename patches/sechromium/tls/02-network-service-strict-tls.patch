@@ -119,10 +119,22 @@ index 81b8b41..16f50c0 100644
 +  Flush() => ();
  };
 diff --git a/services/network/ssl_config_service_mojo.cc b/services/network/ssl_config_service_mojo.cc
-index 9086945..d6c030a 100644
+index 9086945..cfea2a1 100644
 --- a/services/network/ssl_config_service_mojo.cc
 +++ b/services/network/ssl_config_service_mojo.cc
-@@ -82,6 +82,12 @@ void SSLConfigServiceMojo::OnSSLConfigUpdated(mojom::SSLConfigPtr ssl_config) {
+@@ -8,7 +8,11 @@
+ 
+ #include "base/strings/string_util.h"
+ #include "mojo/public/cpp/bindings/type_converter.h"
++#include "net/ssl/ssl_config.h"
++#include "net/ssl/ssl_connection_status_flags.h"
++#include "net/ssl/ssl_info.h"
+ #include "services/network/ssl_config_type_converter.h"
++#include "third_party/boringssl/src/include/openssl/ssl.h"
+ 
+ namespace network {
+ 
+@@ -82,6 +86,40 @@ void SSLConfigServiceMojo::OnSSLConfigUpdated(mojom::SSLConfigPtr ssl_config) {
    }
  }
  
@@ -132,11 +144,39 @@ index 9086945..d6c030a 100644
 +  std::move(callback).Run();
 +}
 +
++bool SSLConfigServiceMojo::StrictTlsAllowsConnection(
++    std::string_view hostname,
++    const net::SSLInfo& ssl_info) const {
++  if (!ssl_context_config_.strict_tls) {
++    return true;
++  }
++  // Same rules as SSLConnectJob: TLS 1.3 with ChaCha20-Poly1305, or for hosts
++  // with an exception, at least the protocol version the user accepted.
++  uint16_t version;
++  switch (net::SSLConnectionStatusToVersion(ssl_info.connection_status)) {
++    case net::SSL_CONNECTION_VERSION_TLS1_3:
++      version = net::SSL_PROTOCOL_VERSION_TLS1_3;
++      break;
++    case net::SSL_CONNECTION_VERSION_TLS1_2:
++      version = net::SSL_PROTOCOL_VERSION_TLS1_2;
++      break;
++    default:
++      return false;
++  }
++  auto exception = ssl_context_config_.strict_tls_exceptions.find(hostname);
++  if (exception != ssl_context_config_.strict_tls_exceptions.end()) {
++    return version >= exception->second;
++  }
++  return version == net::SSL_PROTOCOL_VERSION_TLS1_3 &&
++         net::SSLConnectionStatusToCipherSuite(ssl_info.connection_status) ==
++             SSL_CIPHER_CHACHA20_POLY1305_SHA256;
++}
++
  net::SSLContextConfig SSLConfigServiceMojo::GetSSLContextConfig() {
    return ssl_context_config_;
  }
 diff --git a/services/network/ssl_config_service_mojo.h b/services/network/ssl_config_service_mojo.h
-index 58c1517..12de5c6 100644
+index 58c1517..0d9bd38 100644
 --- a/services/network/ssl_config_service_mojo.h
 +++ b/services/network/ssl_config_service_mojo.h
 @@ -46,6 +46,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) SSLConfigServiceMojo
@@ -147,6 +187,15 @@ index 58c1517..12de5c6 100644
  
    // net::SSLConfigService implementation:
    net::SSLContextConfig GetSSLContextConfig() override;
+@@ -56,6 +57,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) SSLConfigServiceMojo
+ 
+   bool CanShareConnectionWithClientCerts(
+       std::string_view hostname) const override;
++  bool StrictTlsAllowsConnection(std::string_view hostname,
++                                 const net::SSLInfo& ssl_info) const override;
+ 
+  private:
+   mojo::Receiver<mojom::SSLConfigClient> receiver_{this};
 diff --git a/services/network/ssl_config_type_converter.cc b/services/network/ssl_config_type_converter.cc
 index 0871ff5..9581b5b 100644
 --- a/services/network/ssl_config_type_converter.cc

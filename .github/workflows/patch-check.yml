@@ -28,4 +28,4 @@ jobs:
         run: scripts/check-patches.sh
 
       - name: Check shell scripts
-        run: bash -n scripts/*.sh
+        run: for f in scripts/*.sh; do bash -n "$f"; done

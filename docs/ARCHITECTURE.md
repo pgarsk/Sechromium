@@ -20,7 +20,7 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 2. **Probe:** Schlägt der strikte Handshake mit einem typischen Aushandlungsfehler fehl, baut `SSLConnectJob` **einmal** ohne Einschränkung neu auf. Dabei werden Version, Cipher und Gruppe ermittelt, also was der Server tatsächlich kann. Erfüllt das Ergebnis die Richtlinie nicht, wird die Verbindung verworfen. Das Ergebnis landet im `SSLClientContext`, der Fehler lautet `ERR_SSL_SECHROMIUM_STRICT_TLS` (-199). Über die Probe-Verbindung fließen keine Anwendungsdaten, und sie nutzt weder den Session-Cache noch 0-RTT.
 3. **Hauptframe:** `SechromiumStrictTlsNavigationThrottle` fragt das Probe-Ergebnis über `NetworkContext::GetStrictTlsProbeResult` ab. Dann zeigt es eine Warnseite im Layout der Zertifikatsfehler: Host, Protokoll (z. B. `TLS 1.2, ECDHE_RSA, AES_128_GCM, X25519`) und ob Post-Quanten-Schlüsselaustausch genutzt wird. „Zurück“ ist die Hauptaktion. Die Zustimmung liegt im Detailbereich.
 4. **Unterressourcen und iframes (Android):** `SechromiumStrictTlsSubresourceNotifier` sammelt blockierte Server der aktuellen Seite. Eine Android-Message listet sie mit Protokoll auf und bietet „30 Tage lang erlauben“ an. Nur Hosts mit Probe-Ergebnis im Network Service werden angezeigt. Ein kompromittierter Renderer kann so keine Hosts unterschieben.
-5. **Ausnahme:** Sie wird in `local_state` gespeichert (`sechromium.strict_tls.exceptions`: Host → Ablaufzeit, akzeptierte Version, Cipher, Gruppe). `SSLConfigServiceManager` überträgt sie an alle Network Contexts. Erst nach `SSLConfigClient::Flush()` wird neu geladen, damit kein Wettlauf mit dem Reload entsteht. Abgelaufene Einträge entfernt ein Timer automatisch.
+5. **Ausnahme:** Sie wird in `local_state` gespeichert (`sechromium.strict_tls.exceptions`: Host → Ablaufzeit, akzeptierte Version, Cipher, Gruppe). `SSLConfigServiceManager` überträgt sie an alle Network Contexts. Erst nach `SSLConfigClient::Flush()` wird neu geladen, damit kein Wettlauf mit dem Reload entsteht. Abgelaufene Einträge entfernt ein Timer automatisch (Wanduhrzeit, läuft also auch über den Standby weiter).
 6. **Mindestversion:** Eine Ausnahme gilt nur für die akzeptierte Version oder höher. Akzeptiert man TLS 1.2, wird später kein TLS 1.0 ausgehandelt, ohne erneut zu fragen. TLS 1.0/1.1 bleiben in Chromium ohnehin deaktiviert.
 
 ### Post-Quanten
@@ -33,13 +33,15 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 - **Viele Server bieten ChaCha20 unter TLS 1.3 nicht an,** z. B. Windows/IIS (Schannel) und manche Load Balancer. Diese Seiten zeigen die Warnseite, bis man zustimmt.
 - **Ausnahmen sind global** (`local_state`): Sie gelten auch im Inkognito-Modus. „Browserdaten löschen“ entfernt sie nicht. Sie laufen nach 30 Tagen ab. Eine Verwaltungsoberfläche fehlt noch. Komplettes Zurücksetzen: Flag aus- und wieder einschalten oder App-Daten löschen.
 - **Ohne Dialog:** Anfragen ohne Tab (Service Worker, Downloads im Hintergrund) und DNS-over-HTTPS unterliegen der Richtlinie, scheitern aber still. Bei DoH im automatischen Modus fällt Chromium auf System-DNS zurück.
-- **Nicht abgedeckt:** Happy Eyeballs v3 (nur per Flag aktivierbar, standardmäßig aus) und WebTransport (eigener QUIC-Client; ob er der QUIC-Sperre folgt, ist nicht geprüft).
+- **Happy Eyeballs v3 ist abgeschaltet** (auch per Policy nicht aktivierbar, der Flag-Eintrag fehlt). Dessen Verbindungsaufbau (`TlsStreamAttempt`) würde die Richtlinie umgehen.
+- **HTTP/2-Pooling:** Eine bestehende Verbindung wird für einen anderen Host nur wiederverwendet, wenn sie die Richtlinie für diesen Host erfüllt (`SSLConfigService::StrictTlsAllowsConnection`). Eine Ausnahme für Host A gilt so nicht für Host B auf derselben IP.
+- **Nicht abgedeckt:** WebTransport (eigener QUIC-Client; ob er der QUIC-Sperre folgt, ist nicht geprüft).
 - **ChaCha20 vs. AES-GCM:** Mit Hardware-AES (ARMv8 Crypto Extensions) ist AES-GCM ebenso sicher und schneller. Die Richtlinie folgt hier der Vorgabe, nicht einer kryptografischen Notwendigkeit.
 - **Probe-Handshake:** Die zweite Verbindung verrät dem Server nichts Neues, kostet aber bei jedem blockierten Server einen zusätzlichen Roundtrip.
 
 ### Wichtige Dateien
 
-`net/socket/ssl_connect_job.cc`, `net/socket/ssl_client_socket_impl.cc`, `services/network/network_context.cc`, `chrome/browser/ssl/sechromium_strict_tls*.{h,cc}`, `chrome/browser/ssl/ssl_config_service_manager.cc`, `chrome/app/sechromium_strings.grdp`.
+`net/socket/ssl_connect_job.cc`, `net/socket/ssl_client_socket_impl.cc`, `net/spdy/spdy_session.cc`, `services/network/network_context.cc`, `services/network/ssl_config_service_mojo.cc`, `chrome/browser/ssl/sechromium_strict_tls*.{h,cc}`, `chrome/browser/ssl/ssl_config_service_manager.cc`, `chrome/app/sechromium_strings.grdp`.
 
 ## Werbe- und Trackerblocker
 

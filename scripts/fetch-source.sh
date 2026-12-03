@@ -47,9 +47,10 @@ target_os = ["android"]
 GCLIENT
 
 # Files created by earlier patch runs are untracked; remove them so the
-# patches apply again (gclient --reset only resets tracked files).
-if [[ -f "$SRC_DIR/.sechromium-patched" ]]; then
-  log "removing files created by the previous patch run"
+# patches apply again (gclient --reset only resets tracked files). This also
+# covers a patch run that failed partway and left no marker.
+if [[ -d "$SRC_DIR" ]]; then
+  log "removing files created by earlier patch runs"
   { created_files "$UNGOOGLED_DIR/patches"; created_files "$REPO_DIR/patches"; } |
     while IFS= read -r f; do rm -f -- "$SRC_DIR/$f"; done
   rm -f "$SRC_DIR/.sechromium-patched" "$WORK_DIR/domsubcache.tar.gz"

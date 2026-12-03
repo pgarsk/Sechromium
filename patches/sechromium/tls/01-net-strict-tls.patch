@@ -18,8 +18,24 @@ index fa9cf12..4e87fbf 100644
  // Certificate error codes
  //
  // The values of certificate error codes must be consecutive.
+diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
+index b80b661..b4ee500 100644
+--- a/net/dns/host_resolver_manager.cc
++++ b/net/dns/host_resolver_manager.cc
+@@ -719,7 +719,10 @@ void HostResolverManager::SetIsHappyEyeballsV3Enabled(bool enabled) {
+ }
+ 
+ bool HostResolverManager::IsHappyEyeballsV3Enabled() const {
+-  return is_happy_eyeballs_v3_enabled_;
++  // Sechromium: the strict TLS policy is enforced in SSLConnectJob. HEv3
++  // connects through HttpStreamPool/TlsStreamAttempt instead, which would
++  // bypass it, so HEv3 stays off regardless of feature, policy or pref.
++  return false;
+ }
+ 
+ void HostResolverManager::SetMaxQueuedJobsForTesting(size_t value) {
 diff --git a/net/socket/ssl_client_socket.cc b/net/socket/ssl_client_socket.cc
-index 2b6cb80..becb1d2 100644
+index 2b6cb80..c2df72b 100644
 --- a/net/socket/ssl_client_socket.cc
 +++ b/net/socket/ssl_client_socket.cc
 @@ -286,6 +286,28 @@ void SSLClientContext::SetClientCertificate(
@@ -323,6 +339,21 @@ index 4ffca0a..cadd0d1 100644
    // True if the use of stale DNS results should be disabled for this connection
    // attempt. Set to true when a previous connection attempt via stale DNS
    // failed and the job needs to retry with fresh results.
+diff --git a/net/spdy/spdy_session.cc b/net/spdy/spdy_session.cc
+index 616dea6..aa71dff 100644
+--- a/net/spdy/spdy_session.cc
++++ b/net/spdy/spdy_session.cc
+@@ -740,6 +740,10 @@ bool SpdySession::CanPool(TransportSecurityState* transport_security_state,
+   if (!ssl_info.cert->VerifyNameMatch(new_hostname))
+     return false;
+ 
++  if (!ssl_config_service.StrictTlsAllowsConnection(new_hostname, ssl_info)) {
++    return false;
++  }
++
+   if (transport_security_state->CheckPublicKeyPins(
+           new_hostname, ssl_info.is_issued_by_known_root,
+           ssl_info.public_key_hashes) ==
 diff --git a/net/ssl/ssl_config.h b/net/ssl/ssl_config.h
 index 91a9be2..db14629 100644
 --- a/net/ssl/ssl_config.h
@@ -345,7 +376,7 @@ index 91a9be2..db14629 100644
    bool require_ecdhe = false;
  
 diff --git a/net/ssl/ssl_config_service.h b/net/ssl/ssl_config_service.h
-index 56f2ceb..2bbc639 100644
+index 56f2ceb..f736ced 100644
 --- a/net/ssl/ssl_config_service.h
 +++ b/net/ssl/ssl_config_service.h
 @@ -6,9 +6,11 @@
@@ -360,7 +391,16 @@ index 56f2ceb..2bbc639 100644
  #include "base/observer_list.h"
  #include "net/base/ech_mode.h"
  #include "net/base/net_export.h"
-@@ -109,6 +111,18 @@ struct NET_EXPORT SSLContextConfig {
+@@ -17,6 +19,8 @@
+ 
+ namespace net {
+ 
++class SSLInfo;
++
+ // Represents a given named group in TLS, used in supported_groups and
+ // key_share.
+ struct NET_EXPORT SSLNamedGroupInfo {
+@@ -109,6 +113,18 @@ struct NET_EXPORT SSLContextConfig {
    // This should be used if `time_bound_trust_anchor_ids` is not present or if
    // the system time is after `time_bound_trust_anchor_ids->max_usable_time`.
    std::vector<uint8_t> trust_anchor_ids;
@@ -379,3 +419,18 @@ index 56f2ceb..2bbc639 100644
  };
  
  // The interface for retrieving global SSL configuration.  This interface
+@@ -162,6 +178,14 @@ class NET_EXPORT SSLConfigService {
+   virtual bool CanShareConnectionWithClientCerts(
+       std::string_view hostname) const = 0;
+ 
++  // Sechromium strict TLS policy: returns whether an existing connection that
++  // negotiated `ssl_info` may carry requests for `hostname`. Used when pooling
++  // HTTP/2 sessions across hosts, which bypasses SSLConnectJob.
++  virtual bool StrictTlsAllowsConnection(std::string_view hostname,
++                                         const SSLInfo& ssl_info) const {
++    return true;
++  }
++
+   // Add an observer of this service.
+   void AddObserver(Observer* observer);
+ 

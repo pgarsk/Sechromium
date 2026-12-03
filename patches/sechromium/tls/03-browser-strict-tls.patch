@@ -87,7 +87,7 @@ index 0000000..80d1e86
 +  </message>
 +</grit-part>
 diff --git a/chrome/browser/about_flags.cc b/chrome/browser/about_flags.cc
-index 28eb970..2b32757 100644
+index 28eb970..926c7fe 100644
 --- a/chrome/browser/about_flags.cc
 +++ b/chrome/browser/about_flags.cc
 @@ -206,6 +206,7 @@
@@ -106,6 +106,18 @@ index 28eb970..2b32757 100644
  // Include generated flags for flag unexpiry; see //docs/flag_expiry.md and
  // //tools/flags/generate_unexpire_flags.py.
  #include "build/chromeos_buildflags.h"
+@@ -11369,9 +11371,8 @@ const FeatureEntry kFeatureEntries[] = {
+                                     "DefaultBrowserPromoFre")},
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+-    {"happy-eyeballs-v3", flag_descriptions::kHappyEyeballsV3Name,
+-     flag_descriptions::kHappyEyeballsV3Description, kOsAll,
+-     FEATURE_VALUE_TYPE(net::features::kHappyEyeballsV3)},
++    // happy-eyeballs-v3 is not offered: Sechromium keeps HEv3 off (see
++    // HostResolverManager::IsHappyEyeballsV3Enabled()).
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+     {"management-promotion-banner-flag",
 diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
 index 7bebfa4..fd7f5c5 100644
 --- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
@@ -1353,8 +1365,62 @@ index 0000000..4c712d6
 +};
 +
 +#endif  // CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_SUBRESOURCE_NOTIFIER_H_
+diff --git a/chrome/browser/ssl/ssl_config_overlay.cc b/chrome/browser/ssl/ssl_config_overlay.cc
+index 4f556ff..d3ccd0b 100644
+--- a/chrome/browser/ssl/ssl_config_overlay.cc
++++ b/chrome/browser/ssl/ssl_config_overlay.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ssl/ssl_config_overlay.h"
+ 
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
+ 
+ SSLConfigOverlay::SSLConfigOverlay(OverrideConfigCallback callback)
+@@ -52,6 +53,17 @@ void SSLConfigOverlay::OnSSLConfigUpdated(
+   ApplyOverridesAndNotify(std::move(ssl_config));
+ }
+ 
++void SSLConfigOverlay::Flush(FlushCallback callback) {
++  // Updates are relayed synchronously, so flushing the downstream pipe covers
++  // every update received before this call.
++  if (ssl_config_client_.is_bound()) {
++    ssl_config_client_->Flush(
++        mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback)));
++  } else {
++    std::move(callback).Run();
++  }
++}
++
+ void SSLConfigOverlay::FlushForTesting() {
+   receiver_.FlushForTesting();  // IN-TEST
+   if (ssl_config_client_) {
+diff --git a/chrome/browser/ssl/ssl_config_overlay.h b/chrome/browser/ssl/ssl_config_overlay.h
+index 3bf182b..1eecb92 100644
+--- a/chrome/browser/ssl/ssl_config_overlay.h
++++ b/chrome/browser/ssl/ssl_config_overlay.h
+@@ -54,6 +54,7 @@ class SSLConfigOverlay : public network::mojom::SSLConfigClient {
+ 
+   // network::mojom::SSLConfigClient implementation:
+   void OnSSLConfigUpdated(network::mojom::SSLConfigPtr ssl_config) override;
++  void Flush(FlushCallback callback) override;
+ 
+   void FlushForTesting();
+ 
+diff --git a/chrome/browser/ssl/ssl_config_overlay_unittest.cc b/chrome/browser/ssl/ssl_config_overlay_unittest.cc
+index fa80301..bd4d150 100644
+--- a/chrome/browser/ssl/ssl_config_overlay_unittest.cc
++++ b/chrome/browser/ssl/ssl_config_overlay_unittest.cc
+@@ -40,6 +40,7 @@ class MockSSLConfigClient : public network::mojom::SSLConfigClient {
+               OnSSLConfigUpdated,
+               (network::mojom::SSLConfigPtr),
+               (override));
++  void Flush(FlushCallback callback) override { std::move(callback).Run(); }
+ 
+  private:
+   mojo::Receiver<network::mojom::SSLConfigClient> receiver_{this};
 diff --git a/chrome/browser/ssl/ssl_config_service_manager.cc b/chrome/browser/ssl/ssl_config_service_manager.cc
-index f7deb25..95ae91d 100644
+index f7deb25..1758eac 100644
 --- a/chrome/browser/ssl/ssl_config_service_manager.cc
 +++ b/chrome/browser/ssl/ssl_config_service_manager.cc
 @@ -6,10 +6,12 @@
@@ -1460,7 +1526,7 @@ index f7deb25..95ae91d 100644
 +    return;
 +  }
 +  strict_tls_expiry_timer_.Start(
-+      FROM_HERE, (*next_expiry - now) + base::Seconds(1),
++      FROM_HERE, *next_expiry + base::Seconds(1),
 +      base::BindOnce(
 +          [](SSLConfigServiceManager* manager) {
 +            manager->SendNewSSLConfig();
@@ -1502,7 +1568,7 @@ index f7deb25..95ae91d 100644
  }
  
 diff --git a/chrome/browser/ssl/ssl_config_service_manager.h b/chrome/browser/ssl/ssl_config_service_manager.h
-index 79c9852..dd336de 100644
+index 79c9852..e9176dc 100644
 --- a/chrome/browser/ssl/ssl_config_service_manager.h
 +++ b/chrome/browser/ssl/ssl_config_service_manager.h
 @@ -5,6 +5,9 @@
@@ -1511,7 +1577,7 @@ index 79c9852..dd336de 100644
  
 +#include "base/functional/callback_forward.h"
 +#include "base/memory/raw_ptr.h"
-+#include "base/timer/timer.h"
++#include "base/timer/wall_clock_timer.h"
  #include "components/prefs/pref_change_registrar.h"
  #include "components/prefs/pref_member.h"
  #include "mojo/public/cpp/bindings/remote_set.h"
@@ -1537,17 +1603,31 @@ index 79c9852..dd336de 100644
    // Returns the current `SSLConfig` settings from preferences and other
    // applicable data sources. Assumes `disabled_cipher_suites_` is up-to-date,
    // but reads all other settings from live prefs.
-@@ -100,6 +113,10 @@ class SSLConfigServiceManager {
+@@ -100,6 +113,11 @@ class SSLConfigServiceManager {
  
    PrefChangeRegistrar local_state_change_registrar_;
  
 +  // Sechromium strict TLS policy.
 +  raw_ptr<PrefService> local_state_;
-+  base::OneShotTimer strict_tls_expiry_timer_;
++  // Wall-clock based, so expiry is not delayed while the device sleeps.
++  base::WallClockTimer strict_tls_expiry_timer_;
 +
    // The local_state prefs.
    BooleanPrefMember rev_checking_enabled_;
    BooleanPrefMember rev_checking_required_local_anchors_;
+diff --git a/chrome/browser/ssl/ssl_config_service_manager_unittest.cc b/chrome/browser/ssl/ssl_config_service_manager_unittest.cc
+index bad10d0..9b8388f 100644
+--- a/chrome/browser/ssl/ssl_config_service_manager_unittest.cc
++++ b/chrome/browser/ssl/ssl_config_service_manager_unittest.cc
+@@ -113,6 +113,8 @@ class SSLConfigServiceManagerTest : public testing::Test,
+       run_loop_->Quit();
+   }
+ 
++  void Flush(FlushCallback callback) override { std::move(callback).Run(); }
++
+  protected:
+   content::BrowserTaskEnvironment task_environment_;
+ 
 diff --git a/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java b/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java
 index a09dc31..9127081 100644
 --- a/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java

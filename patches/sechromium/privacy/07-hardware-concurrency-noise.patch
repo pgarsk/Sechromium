@@ -9,7 +9,7 @@ real count or ReducedSystemInfo's constant 2. When off, the previous
 behaviour (ReducedSystemInfo => 2) applies.
 
 diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
-index d1f2628..44335b5 100644
+index d1f2628..55aa310 100644
 --- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
 +++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
 @@ -8,6 +8,7 @@
@@ -20,7 +20,7 @@ index d1f2628..44335b5 100644
  #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
  #include "third_party/blink/renderer/core/probe/core_probes.h"
  #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
-@@ -85,6 +86,15 @@ void NavigatorBase::Trace(Visitor* visitor) const {
+@@ -85,6 +86,19 @@ void NavigatorBase::Trace(Visitor* visitor) const {
  }
  
  unsigned int NavigatorBase::hardwareConcurrency() const {
@@ -28,10 +28,14 @@ index d1f2628..44335b5 100644
 +  // instead of a constant, so that this attribute does not link sites. Takes
 +  // precedence over ReducedSystemInfo's constant 2.
 +  if (RuntimeEnabledFeatures::FingerprintingHardwareConcurrencyNoiseEnabled()) {
-+    return FingerprintingNoise::HardwareConcurrency(
++    unsigned int noised = FingerprintingNoise::HardwareConcurrency(
 +        FingerprintingSeedFor(GetExecutionContext(),
 +                              FingerprintingNoiseDomain::kHardwareConcurrency),
 +        NavigatorConcurrentHardware::hardwareConcurrency());
++    // DevTools emulation still overrides the reported value.
++    probe::ApplyHardwareConcurrencyOverride(
++        probe::ToCoreProbeSink(GetExecutionContext()), noised);
++    return noised;
 +  }
    if (base::FeatureList::IsEnabled(blink::features::kReducedSystemInfo))
      return 2;
