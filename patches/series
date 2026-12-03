@@ -1,0 +1,4 @@
+# Sechromium patches, applied after ungoogled-chromium's patches.
+sechromium/tls/01-net-strict-tls.patch
+sechromium/tls/02-network-service-strict-tls.patch
+sechromium/tls/03-browser-strict-tls.patch

@@ -1,0 +1,124 @@
+name: Release
+
+# Builds a signed APK when a release tag (v*) is pushed and attaches it to the
+# GitHub release of that tag.
+#
+# A Chromium Android build needs ~250 GB disk, 32+ GB RAM and many hours,
+# which exceeds GitHub's standard runners (14 GB disk, 6 h job limit). The
+# build job therefore runs on a self-hosted runner by default; see
+# docs/BUILD.md.
+#
+# Repository variables (Settings > Secrets and variables > Actions):
+#   SECHROMIUM_RUNNER          JSON runner labels, default ["self-hosted","linux","x64"]
+#   SECHROMIUM_WORK_DIR        persistent work dir on the runner (keeps the checkout);
+#                              default: next to the repository checkout
+#   SECHROMIUM_TIMEOUT_MINUTES build job timeout, default 2160 (36 h)
+#   SECHROMIUM_INSTALL_BUILD_DEPS  "1" to run install-build-deps.sh (needs sudo)
+#   SECHROMIUM_CERT_SHA256     expected SHA-256 of the signing certificate
+# Secrets:
+#   SECHROMIUM_KEYSTORE_BASE64   release keystore (base64)
+#   SECHROMIUM_KEYSTORE_PASSWORD password of keystore and key (must be equal)
+#   SECHROMIUM_KEY_ALIAS         key alias in the keystore
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ${{ fromJSON(vars.SECHROMIUM_RUNNER || '["self-hosted","linux","x64"]') }}
+    timeout-minutes: ${{ fromJSON(vars.SECHROMIUM_TIMEOUT_MINUTES || '2160') }}
+    env:
+      WORK_DIR: ${{ vars.SECHROMIUM_WORK_DIR || format('{0}/../sechromium-work', github.workspace) }}
+      SECHROMIUM_VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SECHROMIUM_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SECHROMIUM_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SECHROMIUM_KEY_ALIAS }}
+        run: |
+          missing=0
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS; do
+            if [[ -z "${!v}" ]]; then echo "::error::secret SECHROMIUM_$v is not set"; missing=1; fi
+          done
+          exit "$missing"
+
+      - name: Fetch sources
+        env:
+          INSTALL_BUILD_DEPS: ${{ vars.SECHROMIUM_INSTALL_BUILD_DEPS || '0' }}
+        run: scripts/fetch-source.sh
+
+      - name: Apply patches
+        run: scripts/apply-patches.sh
+
+      - name: Build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SECHROMIUM_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SECHROMIUM_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SECHROMIUM_KEY_ALIAS }}
+        run: |
+          keystore="$RUNNER_TEMP/sechromium-release.keystore"
+          ( umask 077 && base64 -d <<<"$KEYSTORE_BASE64" >"$keystore" )
+          export EXTRA_GN_ARGS="android_keystore_path = \"$keystore\"
+          android_keystore_name = \"$KEY_ALIAS\"
+          android_keystore_password = \"$KEYSTORE_PASSWORD\""
+          scripts/build.sh
+
+      - name: Verify signature
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.SECHROMIUM_CERT_SHA256 }}
+        run: |
+          apk="$WORK_DIR/dist/Sechromium-$SECHROMIUM_VERSION-arm64.apk"
+          scripts/verify-apk.sh "$apk"
+          (cd "$WORK_DIR/dist" && sha256sum "$(basename "$apk")" >SHA256SUMS)
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/sechromium-release.keystore"
+          # args.gn holds the keystore password.
+          source scripts/env.sh && rm -f "$OUT_DIR/args.gn"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: |
+            ${{ env.WORK_DIR }}/dist/Sechromium-${{ github.ref_name }}-arm64.apk
+            ${{ env.WORK_DIR }}/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: dist
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "Sechromium $TAG" \
+              --notes "Android arm64 APK. Verify with SHA256SUMS. Install: allow installing from unknown sources, then open the APK."
+          fi

@@ -1,0 +1,381 @@
+# Sechromium strict TLS (1/3): net stack. Restricts TLS to 1.3 + ChaCha20-Poly1305, probes the parameters a non-compliant server offers and fails with ERR_SSL_SECHROMIUM_STRICT_TLS.
+
+diff --git a/net/base/net_error_list.h b/net/base/net_error_list.h
+index fa9cf12..4e87fbf 100644
+--- a/net/base/net_error_list.h
++++ b/net/base/net_error_list.h
+@@ -490,6 +490,13 @@ NET_ERROR(CONTROL_MSG_TOO_BIG, -189)
+ // address without 'direct-sockets-multicast' permissions policy.
+ NET_ERROR(MULTICAST_NOT_ALLOWED, -190)
+ 
++// Sechromium: the server could not negotiate a connection that satisfies the
++// strict TLS policy (TLS 1.3 with TLS_CHACHA20_POLY1305_SHA256 only, or the
++// minimum protocol version the user previously approved for this host). A
++// separate probe handshake determined what the server would negotiate; the
++// result is available from SSLClientContext::GetStrictTlsProbeResult().
++NET_ERROR(SSL_SECHROMIUM_STRICT_TLS, -199)
++
+ // Certificate error codes
+ //
+ // The values of certificate error codes must be consecutive.
+diff --git a/net/socket/ssl_client_socket.cc b/net/socket/ssl_client_socket.cc
+index 2b6cb80..becb1d2 100644
+--- a/net/socket/ssl_client_socket.cc
++++ b/net/socket/ssl_client_socket.cc
+@@ -286,6 +286,28 @@ void SSLClientContext::SetClientCertificate(
+   NotifySSLConfigForServersChanged({server});
+ }
+ 
++void SSLClientContext::SetStrictTlsProbeResult(
++    const HostPortPair& server,
++    const StrictTlsProbeResult& result) {
++  // Keep the store small; it only needs to survive until the browser asked
++  // for the result to render the interstitial or the subresource notice.
++  constexpr size_t kMaxStrictTlsProbeResults = 256;
++  if (strict_tls_probe_results_.size() >= kMaxStrictTlsProbeResults &&
++      !strict_tls_probe_results_.contains(server)) {
++    strict_tls_probe_results_.erase(strict_tls_probe_results_.begin());
++  }
++  strict_tls_probe_results_[server] = result;
++}
++
++std::optional<StrictTlsProbeResult> SSLClientContext::GetStrictTlsProbeResult(
++    const HostPortPair& server) const {
++  auto it = strict_tls_probe_results_.find(server);
++  if (it == strict_tls_probe_results_.end()) {
++    return std::nullopt;
++  }
++  return it->second;
++}
++
+ bool SSLClientContext::ClearClientCertificate(const HostPortPair& server) {
+   if (!ssl_client_auth_cache_.Remove(server)) {
+     return false;
+diff --git a/net/socket/ssl_client_socket.h b/net/socket/ssl_client_socket.h
+index 4046a96..001a78b 100644
+--- a/net/socket/ssl_client_socket.h
++++ b/net/socket/ssl_client_socket.h
+@@ -7,12 +7,15 @@
+ 
+ #include <stdint.h>
+ 
++#include <map>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include "base/containers/flat_set.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/observer_list.h"
++#include "net/base/host_port_pair.h"
+ #include "net/base/load_timing_info.h"
+ #include "net/base/net_export.h"
+ #include "net/cert/cert_database.h"
+@@ -124,6 +127,19 @@ class NET_EXPORT SSLClientSocket : public SSLSocket {
+       const NextProtoVector& next_protos);
+ };
+ 
++// Sechromium: parameters a server negotiated in a probe handshake that was
++// made without the strict TLS policy, after the strict handshake failed.
++struct NET_EXPORT StrictTlsProbeResult {
++  // SSL_PROTOCOL_VERSION_* value.
++  uint16_t version = 0;
++  // IANA cipher suite id.
++  uint16_t cipher_suite = 0;
++  // IANA named group id of the key exchange (0 if unknown).
++  uint16_t key_exchange_group = 0;
++
++  bool operator==(const StrictTlsProbeResult&) const = default;
++};
++
+ // Shared state and configuration across multiple SSLClientSockets.
+ class NET_EXPORT SSLClientContext : public SSLConfigService::Observer,
+                                     public CertVerifier::Observer,
+@@ -248,6 +264,14 @@ class NET_EXPORT SSLClientContext : public SSLConfigService::Observer,
+     return ssl_client_auth_cache_.GetCachedServers();
+   }
+ 
++  // Sechromium strict TLS policy: records / returns what `server` negotiated
++  // in the most recent probe handshake. The store is bounded and in-memory
++  // only.
++  void SetStrictTlsProbeResult(const HostPortPair& server,
++                               const StrictTlsProbeResult& result);
++  std::optional<StrictTlsProbeResult> GetStrictTlsProbeResult(
++      const HostPortPair& server) const;
++
+   // Add an observer to be notified when configuration has changed.
+   // RemoveObserver() must be called before |observer| is destroyed.
+   void AddObserver(Observer* observer);
+@@ -280,6 +304,8 @@ class NET_EXPORT SSLClientContext : public SSLConfigService::Observer,
+ 
+   SSLClientAuthCache ssl_client_auth_cache_;
+ 
++  std::map<HostPortPair, StrictTlsProbeResult> strict_tls_probe_results_;
++
+   base::ObserverList<Observer, true /* check_empty */> observers_;
+ };
+ 
+diff --git a/net/socket/ssl_client_socket_impl.cc b/net/socket/ssl_client_socket_impl.cc
+index 554e647..9fe1b34 100644
+--- a/net/socket/ssl_client_socket_impl.cc
++++ b/net/socket/ssl_client_socket_impl.cc
+@@ -760,6 +760,21 @@ int SSLClientSocketImpl::Init() {
+     return ERR_UNEXPECTED;
+   }
+ 
++  if (ssl_config_.strict_tls_chacha20) {
++    // Sechromium strict TLS policy: offer TLS 1.3 with
++    // TLS_CHACHA20_POLY1305_SHA256 only. Key exchange groups are unchanged,
++    // so the post-quantum hybrid (X25519MLKEM768) is still preferred.
++    static const uint16_t kStrictTls13Ciphers[] = {
++        SSL_CIPHER_CHACHA20_POLY1305_SHA256};
++    if (!SSL_set_min_proto_version(ssl_.get(), TLS1_3_VERSION) ||
++        !SSL_set_max_proto_version(ssl_.get(), TLS1_3_VERSION) ||
++        !SSL_set1_tls13_ciphers(ssl_.get(), kStrictTls13Ciphers,
++                                /*flags=*/nullptr,
++                                std::size(kStrictTls13Ciphers))) {
++      return ERR_UNEXPECTED;
++    }
++  }
++
+   SSL_set_early_data_enabled(ssl_.get(), ssl_config_.early_data_enabled);
+ 
+   // TODO(crbug.com/41393419): Make this option not a no-op in BoringSSL and
+@@ -886,6 +901,7 @@ int SSLClientSocketImpl::Init() {
+   // The compliance policy must be the last thing configured in order to have
+   // defined behavior.
+   if (context_->config().tls13_cipher_prefer_aes_256 &&
++      !ssl_config_.strict_tls_chacha20 &&
+       !SSL_set_compliance_policy(ssl_.get(),
+                                  ssl_compliance_policy_cnsa_202407)) {
+     return ERR_UNEXPECTED;
+@@ -970,6 +986,17 @@ int SSLClientSocketImpl::DoHandshakeComplete(int result) {
+   // not happen.
+   CHECK(!used_ech_name_override_);
+ 
++  if (ssl_config_.strict_tls_chacha20) {
++    // Sechromium strict TLS policy. BoringSSL already rejects anything that
++    // was not offered; this is defense in depth.
++    const SSL_CIPHER* negotiated_cipher = SSL_get_current_cipher(ssl_.get());
++    if (SSL_version(ssl_.get()) != TLS1_3_VERSION || !negotiated_cipher ||
++        SSL_CIPHER_get_protocol_id(negotiated_cipher) !=
++            SSL_CIPHER_CHACHA20_POLY1305_SHA256) {
++      return ERR_SSL_VERSION_OR_CIPHER_MISMATCH;
++    }
++  }
++
+   const uint8_t* alpn_proto = nullptr;
+   unsigned alpn_len = 0;
+   SSL_get0_alpn_selected(ssl_.get(), &alpn_proto, &alpn_len);
+@@ -1655,7 +1682,10 @@ bool SSLClientSocketImpl::IsRenegotiationAllowed() const {
+ }
+ 
+ bool SSLClientSocketImpl::IsCachingEnabled() const {
+-  return context_->ssl_client_session_cache() != nullptr;
++  // Sechromium: probe connections must not leave sessions behind that a
++  // later strict connection could resume.
++  return context_->ssl_client_session_cache() != nullptr &&
++         !ssl_config_.strict_tls_probe;
+ }
+ 
+ void SSLClientSocketImpl::MaybeClearEarlyDataCache(int error) {
+diff --git a/net/socket/ssl_connect_job.cc b/net/socket/ssl_connect_job.cc
+index 3776d69..cd4466c 100644
+--- a/net/socket/ssl_connect_job.cc
++++ b/net/socket/ssl_connect_job.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "net/socket/ssl_connect_job.h"
+ 
++#include <algorithm>
+ #include <cstdlib>
+ #include <memory>
+ #include <set>
+@@ -395,6 +396,36 @@ int SSLConnectJob::DoSSLConnect() {
+       *common_connect_job_params()->ignore_certificate_errors;
+   ssl_config.network_anonymization_key = params_->network_anonymization_key();
+ 
++  // Sechromium strict TLS policy.
++  strict_tls_applied_ = false;
++  const SSLContextConfig& context_config = ssl_client_context()->config();
++  if (context_config.strict_tls) {
++    if (strict_tls_probing_) {
++      // Only find out what the server negotiates with the regular
++      // configuration. The resulting socket is never handed out unless it
++      // happens to satisfy the policy, see DoSSLConnectComplete().
++      ssl_config.strict_tls_probe = true;
++      ssl_config.early_data_enabled = false;
++    } else {
++      strict_tls_applied_ = true;
++      auto exception = context_config.strict_tls_exceptions.find(
++          params_->host_and_port().host());
++      if (exception == context_config.strict_tls_exceptions.end()) {
++        ssl_config.strict_tls_chacha20 = true;
++        strict_tls_require_chacha20_ = true;
++        strict_tls_min_version_ = SSL_PROTOCOL_VERSION_TLS1_3;
++      } else {
++        // The user accepted a downgrade for this host. Never go below the
++        // protocol version that was negotiated when they accepted it.
++        strict_tls_require_chacha20_ = false;
++        strict_tls_min_version_ = std::max<uint16_t>(
++            exception->second, ssl_config.version_min_override.value_or(
++                                   context_config.version_min));
++        ssl_config.version_min_override = strict_tls_min_version_;
++      }
++    }
++  }
++
+   if (is_connected_via_stale_dns_) {
+     // If we are connecting via stale DNS, we must disable early data.
+     // Early data allows the TLS handshake to complete prematurely, which would
+@@ -472,6 +503,71 @@ int SSLConnectJob::DoSSLConnectComplete(int result) {
+     return OK;
+   }
+ 
++  // Sechromium strict TLS policy: if the restricted handshake failed, run one
++  // probe handshake without the restriction, so the user can be shown exactly
++  // which protocol the server offers before deciding to accept a downgrade.
++  if (strict_tls_applied_ && !strict_tls_probe_done_ &&
++      (result == ERR_CONNECTION_CLOSED || result == ERR_CONNECTION_RESET ||
++       result == ERR_SSL_PROTOCOL_ERROR ||
++       result == ERR_SSL_VERSION_OR_CIPHER_MISMATCH ||
++       result == ERR_SSL_DECRYPT_ERROR_ALERT ||
++       result == ERR_SSL_BAD_RECORD_MAC_ALERT ||
++       result == ERR_NOT_IMPLEMENTED)) {
++    ResetStateForRestart();
++    strict_tls_probing_ = true;
++    // The probe replaces the generic retry below.
++    disable_legacy_crypto_with_fallback_ = false;
++    next_state_ = GetInitialState(params_->GetConnectionType());
++    return OK;
++  }
++
++  if (strict_tls_probing_) {
++    strict_tls_probing_ = false;
++    strict_tls_probe_done_ = true;
++    SSLInfo probe_ssl_info;
++    if ((result == OK || IsCertificateError(result)) &&
++        ssl_socket_->GetSSLInfo(&probe_ssl_info)) {
++      StrictTlsProbeResult probe;
++      switch (SSLConnectionStatusToVersion(probe_ssl_info.connection_status)) {
++        case SSL_CONNECTION_VERSION_TLS1_3:
++          probe.version = SSL_PROTOCOL_VERSION_TLS1_3;
++          break;
++        case SSL_CONNECTION_VERSION_TLS1_2:
++          probe.version = SSL_PROTOCOL_VERSION_TLS1_2;
++          break;
++        default:
++          probe.version = 0;
++          break;
++      }
++      probe.cipher_suite =
++          SSLConnectionStatusToCipherSuite(probe_ssl_info.connection_status);
++      probe.key_exchange_group = probe_ssl_info.key_exchange_group;
++      const bool satisfies_policy =
++          probe.version >= strict_tls_min_version_ &&
++          (!strict_tls_require_chacha20_ ||
++           probe.cipher_suite == SSL_CIPHER_CHACHA20_POLY1305_SHA256);
++      if (!satisfies_policy) {
++        ssl_client_context()->SetStrictTlsProbeResult(
++            params_->host_and_port(), probe);
++        net_log().AddEvent(
++            NetLogEventType::SSL_CONNECT_JOB_SSL_CONNECT, [&] {
++              return base::DictValue()
++                  .Set("sechromium_strict_tls_probe_version",
++                       static_cast<int>(probe.version))
++                  .Set("sechromium_strict_tls_probe_cipher",
++                       static_cast<int>(probe.cipher_suite))
++                  .Set("sechromium_strict_tls_probe_group",
++                       static_cast<int>(probe.key_exchange_group));
++            });
++        ssl_socket_->Disconnect();
++        ssl_socket_.reset();
++        return ERR_SSL_SECHROMIUM_STRICT_TLS;
++      }
++      // Otherwise the strict attempt failed for an unrelated, transient
++      // reason and the probe connection is acceptable: use it.
++    }
++  }
++
+   // Historically, many servers which negotiated SHA-1 server signatures in
+   // TLS 1.2 actually support SHA-2 but preferentially sign SHA-1 if available.
+   // In order to get accurate metrics while deprecating SHA-1, we initially
+diff --git a/net/socket/ssl_connect_job.h b/net/socket/ssl_connect_job.h
+index 4ffca0a..cadd0d1 100644
+--- a/net/socket/ssl_connect_job.h
++++ b/net/socket/ssl_connect_job.h
+@@ -235,6 +235,18 @@ class NET_EXPORT_PRIVATE SSLConnectJob : public ConnectJob,
+   // up from the nested ConnectJob.
+   bool is_connected_via_stale_dns_ = false;
+ 
++  // Sechromium strict TLS policy state. `strict_tls_applied_` is true if the
++  // current (non-probe) attempt was restricted by the policy, with
++  // `strict_tls_min_version_` and `strict_tls_require_chacha20_` describing
++  // what an acceptable connection must negotiate. `strict_tls_probing_` is
++  // true while the probe handshake (without the policy) runs; it runs at most
++  // once per job.
++  bool strict_tls_applied_ = false;
++  bool strict_tls_probing_ = false;
++  bool strict_tls_probe_done_ = false;
++  bool strict_tls_require_chacha20_ = false;
++  uint16_t strict_tls_min_version_ = 0;
++
+   // True if the use of stale DNS results should be disabled for this connection
+   // attempt. Set to true when a previous connection attempt via stale DNS
+   // failed and the job needs to retry with fresh results.
+diff --git a/net/ssl/ssl_config.h b/net/ssl/ssl_config.h
+index 91a9be2..db14629 100644
+--- a/net/ssl/ssl_config.h
++++ b/net/ssl/ssl_config.h
+@@ -75,6 +75,16 @@ struct NET_EXPORT SSLConfig {
+   // If unsure, do not enable this option.
+   bool early_data_enabled = false;
+ 
++  // Sechromium strict TLS policy: if true, only TLS 1.3 with
++  // TLS_CHACHA20_POLY1305_SHA256 is offered. Set by SSLConnectJob.
++  bool strict_tls_chacha20 = false;
++
++  // Sechromium: this connection is a probe that only determines which
++  // parameters the server would negotiate without the strict TLS policy. Probe
++  // connections never use or populate the session cache and never send early
++  // data. Set by SSLConnectJob.
++  bool strict_tls_probe = false;
++
+   // If true, causes only ECDHE cipher suites to be enabled.
+   bool require_ecdhe = false;
+ 
+diff --git a/net/ssl/ssl_config_service.h b/net/ssl/ssl_config_service.h
+index 56f2ceb..2bbc639 100644
+--- a/net/ssl/ssl_config_service.h
++++ b/net/ssl/ssl_config_service.h
+@@ -6,9 +6,11 @@
+ #define NET_SSL_SSL_CONFIG_SERVICE_H_
+ 
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/containers/flat_map.h"
+ #include "base/observer_list.h"
+ #include "net/base/ech_mode.h"
+ #include "net/base/net_export.h"
+@@ -109,6 +111,18 @@ struct NET_EXPORT SSLContextConfig {
+   // This should be used if `time_bound_trust_anchor_ids` is not present or if
+   // the system time is after `time_bound_trust_anchor_ids->max_usable_time`.
+   std::vector<uint8_t> trust_anchor_ids;
++
++  // Sechromium strict TLS policy. If true, connections only offer TLS 1.3 with
++  // TLS_CHACHA20_POLY1305_SHA256, unless the host is listed in
++  // `strict_tls_exceptions`.
++  bool strict_tls = false;
++
++  // Hosts for which the user accepted a downgrade from the strict TLS policy,
++  // mapped to the minimum protocol version (SSL_PROTOCOL_VERSION_*) that was
++  // negotiated when the user accepted it. Connections to such a host use the
++  // regular cipher configuration but never a lower protocol version. Expired
++  // exceptions are removed by the embedder before the config is pushed.
++  base::flat_map<std::string, uint16_t> strict_tls_exceptions;
+ };
+ 
+ // The interface for retrieving global SSL configuration.  This interface

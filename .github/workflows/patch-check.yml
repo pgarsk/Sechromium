@@ -1,0 +1,31 @@
+name: Patch check
+
+# Checks on every pull request that ungoogled-chromium's patches and ours
+# still apply to the pinned Chromium release. Runs on a standard runner.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Chromium tarball
+        uses: actions/cache@v4
+        with:
+          path: build/patch-check/*.tar.xz
+          key: chromium-lite-${{ hashFiles('UNGOOGLED_VERSION') }}
+
+      - name: Apply patches
+        run: scripts/check-patches.sh
+
+      - name: Check shell scripts
+        run: bash -n scripts/*.sh

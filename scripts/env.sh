@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Shared settings for the Sechromium build scripts. Source, do not execute.
+# Every path can be overridden from the environment.
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UNGOOGLED_VERSION="$(<"$REPO_DIR/UNGOOGLED_VERSION")"
+UNGOOGLED_COMMIT="$(<"$REPO_DIR/UNGOOGLED_COMMIT")"
+CHROMIUM_VERSION="${UNGOOGLED_VERSION%-*}"
+
+WORK_DIR="${WORK_DIR:-$REPO_DIR/build}"
+DEPOT_TOOLS_DIR="${DEPOT_TOOLS_DIR:-$WORK_DIR/depot_tools}"
+UNGOOGLED_DIR="${UNGOOGLED_DIR:-$WORK_DIR/ungoogled-chromium}"
+CHROMIUM_DIR="${CHROMIUM_DIR:-$WORK_DIR/chromium}"
+SRC_DIR="$CHROMIUM_DIR/src"
+OUT_DIR="${OUT_DIR:-$SRC_DIR/out/Release}"
+DIST_DIR="${DIST_DIR:-$WORK_DIR/dist}"
+
+export PATH="$DEPOT_TOOLS_DIR:$PATH"
+# depot_tools must not update itself in the middle of a build.
+export DEPOT_TOOLS_UPDATE=0
+# Never upload build metrics.
+export DEPOT_TOOLS_METRICS=0
+
+log() { printf '\n==> %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# Prints the files that a quilt patch series creates ("--- /dev/null").
+created_files() {
+  local patches_dir="$1" patch
+  while IFS= read -r patch; do
+    [[ -z "$patch" || "$patch" == \#* ]] && continue
+    awk '/^--- \/dev\/null/ { getline; sub(/^\+\+\+ b\//, ""); sub(/\t.*$/, ""); print }' \
+      "$patches_dir/$patch"
+  done <"$patches_dir/series"
+}
