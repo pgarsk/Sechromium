@@ -1420,7 +1420,7 @@ index fa80301..bd4d150 100644
   private:
    mojo::Receiver<network::mojom::SSLConfigClient> receiver_{this};
 diff --git a/chrome/browser/ssl/ssl_config_service_manager.cc b/chrome/browser/ssl/ssl_config_service_manager.cc
-index f7deb25..1758eac 100644
+index f7deb25..f6acc3d 100644
 --- a/chrome/browser/ssl/ssl_config_service_manager.cc
 +++ b/chrome/browser/ssl/ssl_config_service_manager.cc
 @@ -6,10 +6,12 @@
@@ -1547,7 +1547,7 @@ index f7deb25..1758eac 100644
  
    network::mojom::SSLConfigPtr new_config = GetNewSSLConfig();
    network::mojom::SSLConfig* raw_config = new_config.get();
-@@ -320,6 +377,19 @@ network::mojom::SSLConfigPtr SSLConfigServiceManager::GetNewSSLConfig() const {
+@@ -320,6 +377,23 @@ network::mojom::SSLConfigPtr SSLConfigServiceManager::GetNewSSLConfig() const {
    ConfigureSSLComplianceSettings(key_exchange_compliance_,
                                   tls13_cipher_compliance_, config.get());
  
@@ -1557,10 +1557,14 @@ index f7deb25..1758eac 100644
 +    for (const sechromium::StrictTlsException& exception :
 +         sechromium::GetStrictTlsExceptions(local_state_,
 +                                            base::Time::Now())) {
++      // The network service also checks `expiry` on every connection, so an
++      // exception ends on time even if this config is not resent then.
 +      config->strict_tls_exceptions[exception.host] =
-+          exception.version >= net::SSL_PROTOCOL_VERSION_TLS1_3
-+              ? network::mojom::SSLVersion::kTLS13
-+              : network::mojom::SSLVersion::kTLS12;
++          network::mojom::StrictTlsHostException::New(
++              exception.version >= net::SSL_PROTOCOL_VERSION_TLS1_3
++                  ? network::mojom::SSLVersion::kTLS13
++                  : network::mojom::SSLVersion::kTLS12,
++              exception.expiry);
 +    }
 +  }
 +
@@ -1568,7 +1572,7 @@ index f7deb25..1758eac 100644
  }
  
 diff --git a/chrome/browser/ssl/ssl_config_service_manager.h b/chrome/browser/ssl/ssl_config_service_manager.h
-index 79c9852..e9176dc 100644
+index 79c9852..a3639bf 100644
 --- a/chrome/browser/ssl/ssl_config_service_manager.h
 +++ b/chrome/browser/ssl/ssl_config_service_manager.h
 @@ -5,6 +5,9 @@
@@ -1603,13 +1607,15 @@ index 79c9852..e9176dc 100644
    // Returns the current `SSLConfig` settings from preferences and other
    // applicable data sources. Assumes `disabled_cipher_suites_` is up-to-date,
    // but reads all other settings from live prefs.
-@@ -100,6 +113,11 @@ class SSLConfigServiceManager {
+@@ -100,6 +113,13 @@ class SSLConfigServiceManager {
  
    PrefChangeRegistrar local_state_change_registrar_;
  
 +  // Sechromium strict TLS policy.
 +  raw_ptr<PrefService> local_state_;
-+  // Wall-clock based, so expiry is not delayed while the device sleeps.
++  // Removes expired exceptions from the config sent to the network service.
++  // Enforcement does not depend on it: the network service checks each
++  // exception's expiry itself.
 +  base::WallClockTimer strict_tls_expiry_timer_;
 +
    // The local_state prefs.

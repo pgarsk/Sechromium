@@ -19,9 +19,20 @@ index fa9cf12..4e87fbf 100644
  //
  // The values of certificate error codes must be consecutive.
 diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
-index b80b661..b4ee500 100644
+index b80b661..0616b7f 100644
 --- a/net/dns/host_resolver_manager.cc
 +++ b/net/dns/host_resolver_manager.cc
+@@ -431,8 +431,8 @@ HostResolverManager::HostResolverManager(
+       check_ipv6_on_wifi_(options.check_ipv6_on_wifi),
+       ipv6_reachability_override_(base::FeatureList::IsEnabled(
+           features::kEnableIPv6ReachabilityOverride)),
+-      is_happy_eyeballs_v3_enabled_(
+-          base::FeatureList::IsEnabled(features::kHappyEyeballsV3)),
++      // Sechromium: HEv3 stays off, see IsHappyEyeballsV3Enabled().
++      is_happy_eyeballs_v3_enabled_(false),
+       tick_clock_(base::DefaultTickClock::GetInstance()),
+       https_svcb_options_(
+           options.https_svcb_options
 @@ -719,7 +719,10 @@ void HostResolverManager::SetIsHappyEyeballsV3Enabled(bool enabled) {
  }
  
@@ -196,7 +207,7 @@ index 554e647..9fe1b34 100644
  
  void SSLClientSocketImpl::MaybeClearEarlyDataCache(int error) {
 diff --git a/net/socket/ssl_connect_job.cc b/net/socket/ssl_connect_job.cc
-index 3776d69..cd4466c 100644
+index 3776d69..733983e 100644
 --- a/net/socket/ssl_connect_job.cc
 +++ b/net/socket/ssl_connect_job.cc
 @@ -4,6 +4,7 @@
@@ -207,7 +218,7 @@ index 3776d69..cd4466c 100644
  #include <cstdlib>
  #include <memory>
  #include <set>
-@@ -395,6 +396,36 @@ int SSLConnectJob::DoSSLConnect() {
+@@ -395,6 +396,38 @@ int SSLConnectJob::DoSSLConnect() {
        *common_connect_job_params()->ignore_certificate_errors;
    ssl_config.network_anonymization_key = params_->network_anonymization_key();
  
@@ -223,9 +234,10 @@ index 3776d69..cd4466c 100644
 +      ssl_config.early_data_enabled = false;
 +    } else {
 +      strict_tls_applied_ = true;
-+      auto exception = context_config.strict_tls_exceptions.find(
-+          params_->host_and_port().host());
-+      if (exception == context_config.strict_tls_exceptions.end()) {
++      const StrictTlsHostException* exception =
++          context_config.FindStrictTlsException(
++              params_->host_and_port().host());
++      if (!exception) {
 +        ssl_config.strict_tls_chacha20 = true;
 +        strict_tls_require_chacha20_ = true;
 +        strict_tls_min_version_ = SSL_PROTOCOL_VERSION_TLS1_3;
@@ -234,8 +246,9 @@ index 3776d69..cd4466c 100644
 +        // protocol version that was negotiated when they accepted it.
 +        strict_tls_require_chacha20_ = false;
 +        strict_tls_min_version_ = std::max<uint16_t>(
-+            exception->second, ssl_config.version_min_override.value_or(
-+                                   context_config.version_min));
++            exception->min_version,
++            ssl_config.version_min_override.value_or(
++                context_config.version_min));
 +        ssl_config.version_min_override = strict_tls_min_version_;
 +      }
 +    }
@@ -244,7 +257,7 @@ index 3776d69..cd4466c 100644
    if (is_connected_via_stale_dns_) {
      // If we are connecting via stale DNS, we must disable early data.
      // Early data allows the TLS handshake to complete prematurely, which would
-@@ -472,6 +503,71 @@ int SSLConnectJob::DoSSLConnectComplete(int result) {
+@@ -472,6 +505,71 @@ int SSLConnectJob::DoSSLConnectComplete(int result) {
      return OK;
    }
  
@@ -376,10 +389,10 @@ index 91a9be2..db14629 100644
    bool require_ecdhe = false;
  
 diff --git a/net/ssl/ssl_config_service.h b/net/ssl/ssl_config_service.h
-index 56f2ceb..f736ced 100644
+index 56f2ceb..e3eb7ed 100644
 --- a/net/ssl/ssl_config_service.h
 +++ b/net/ssl/ssl_config_service.h
-@@ -6,9 +6,11 @@
+@@ -6,10 +6,13 @@
  #define NET_SSL_SSL_CONFIG_SERVICE_H_
  
  #include <optional>
@@ -389,9 +402,11 @@ index 56f2ceb..f736ced 100644
  
 +#include "base/containers/flat_map.h"
  #include "base/observer_list.h"
++#include "base/time/time.h"
  #include "net/base/ech_mode.h"
  #include "net/base/net_export.h"
-@@ -17,6 +19,8 @@
+ #include "net/cert/x509_certificate.h"
+@@ -17,6 +20,8 @@
  
  namespace net {
  
@@ -400,7 +415,26 @@ index 56f2ceb..f736ced 100644
  // Represents a given named group in TLS, used in supported_groups and
  // key_share.
  struct NET_EXPORT SSLNamedGroupInfo {
-@@ -109,6 +113,18 @@ struct NET_EXPORT SSLContextConfig {
+@@ -40,6 +45,18 @@ struct NET_EXPORT TimeBoundTrustAnchorIDs {
+   bool operator==(const TimeBoundTrustAnchorIDs&) const = default;
+ };
+ 
++// Sechromium: a downgrade from the strict TLS policy that the user accepted for
++// one host.
++struct NET_EXPORT StrictTlsHostException {
++  // Minimum protocol version (SSL_PROTOCOL_VERSION_*); the version that was
++  // negotiated when the user accepted the downgrade.
++  uint16_t min_version = 0;
++  // The exception no longer applies from this time on.
++  base::Time expiry;
++
++  bool operator==(const StrictTlsHostException&) const = default;
++};
++
+ // Configuration options for SSL connections.
+ struct NET_EXPORT SSLContextConfig {
+   SSLContextConfig();
+@@ -109,6 +126,28 @@ struct NET_EXPORT SSLContextConfig {
    // This should be used if `time_bound_trust_anchor_ids` is not present or if
    // the system time is after `time_bound_trust_anchor_ids->max_usable_time`.
    std::vector<uint8_t> trust_anchor_ids;
@@ -410,16 +444,26 @@ index 56f2ceb..f736ced 100644
 +  // `strict_tls_exceptions`.
 +  bool strict_tls = false;
 +
-+  // Hosts for which the user accepted a downgrade from the strict TLS policy,
-+  // mapped to the minimum protocol version (SSL_PROTOCOL_VERSION_*) that was
-+  // negotiated when the user accepted it. Connections to such a host use the
-+  // regular cipher configuration but never a lower protocol version. Expired
-+  // exceptions are removed by the embedder before the config is pushed.
-+  base::flat_map<std::string, uint16_t> strict_tls_exceptions;
++  // Hosts for which the user accepted a downgrade from the strict TLS policy.
++  // Connections to such a host use the regular cipher configuration but never
++  // a protocol version below the accepted one. Look entries up with
++  // FindStrictTlsException(), which ignores entries past their expiry.
++  base::flat_map<std::string, StrictTlsHostException> strict_tls_exceptions;
++
++  // Returns the unexpired exception for `host`, or nullptr.
++  const StrictTlsHostException* FindStrictTlsException(
++      std::string_view host) const {
++    auto it = strict_tls_exceptions.find(host);
++    if (it == strict_tls_exceptions.end() ||
++        it->second.expiry <= base::Time::Now()) {
++      return nullptr;
++    }
++    return &it->second;
++  }
  };
  
  // The interface for retrieving global SSL configuration.  This interface
-@@ -162,6 +178,14 @@ class NET_EXPORT SSLConfigService {
+@@ -162,6 +201,14 @@ class NET_EXPORT SSLConfigService {
    virtual bool CanShareConnectionWithClientCerts(
        std::string_view hostname) const = 0;
  
