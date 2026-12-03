@@ -87,5 +87,3 @@ Ziel: Cover Your Tracks (EFF) meldet „randomized fingerprint“. Die Werte sin
 - **Global Privacy Control:** Ist an (`Sec-GPC: 1`). DNT wird nicht gesendet. Drittanbieter-Cookies sind blockiert (ungoogled-Standard).
 - **Cover Your Tracks:** Der Test braucht freigegebenes JavaScript auf `coveryourtracks.eff.org` und `firstpartysimulator.net`. In etwa jeder 7. Sitzung liefert hardwareConcurrency auf 8-Kern-Geräten zufällig auf beiden Seiten denselben Wert. Dann reicht es nicht für „randomized“. Ein Neustart des Browsers würfelt neu.
 - **Nicht abgedeckt:** Bildschirm, Zeitzone, Schriften, Sprache, Plattform, Touch, User-Agent/Accept-Header, deviceMemory und Supercookies. Diese Werte sind auf Android ohnehin wenig unterscheidend, bleiben aber konstant.
-
-<!-- SECHROMIUM:FEATURE-SECTIONS -->
