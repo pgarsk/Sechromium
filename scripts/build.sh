@@ -30,10 +30,37 @@ log "gn gen $OUT_DIR"
 log "filter lists"
 # Downloads the filter lists and converts them into the bundled ruleset
 # (needs network access; the result depends on the day of the build).
-"$REPO_DIR/scripts/build-filterlists.sh" "$SRC_DIR" "$OUT_DIR"
+# SKIP_FILTERLISTS=1 keeps rulesets that are already in place (the CI build
+# stages restore the ones from the first stage, so all stages and resumed
+# builds use the same lists).
+filters_dir="$SRC_DIR/chrome/browser/resources/sechromium_adblock"
+if [[ "${SKIP_FILTERLISTS:-0}" == 1 && -s "$filters_dir/unindexed_ruleset.pb" ]]; then
+  log "keeping the existing filter list ruleset ($(<"$filters_dir/ruleset_version.txt"))"
+else
+  "$REPO_DIR/scripts/build-filterlists.sh" "$SRC_DIR" "$OUT_DIR"
+fi
 
 log "ninja chrome_public_apk"
-(cd "$SRC_DIR" && autoninja -C "$OUT_DIR" chrome_public_apk)
+# Chromium's bundled ninja, called directly so that a time limit
+# (NINJA_DEADLINE, a Unix time, used by the CI build stages) interrupts ninja
+# itself; it then keeps everything built so far. Exit code 3 = time limit.
+ninja=("$SRC_DIR/third_party/ninja/ninja" -C "$OUT_DIR" -j "${NINJA_JOBS:-$(nproc)}" chrome_public_apk)
+if [[ -n "${NINJA_DEADLINE:-}" ]]; then
+  NINJA_TIMEOUT_SECONDS=$(( NINJA_DEADLINE - $(date +%s) ))
+  if (( NINJA_TIMEOUT_SECONDS < 900 )); then
+    log "less than 15 minutes left before the deadline; not starting ninja"
+    exit 3
+  fi
+  status=0
+  timeout --signal=INT --kill-after=300 "$NINJA_TIMEOUT_SECONDS" "${ninja[@]}" || status=$?
+  if [[ "$status" == 124 ]]; then
+    log "time limit reached; the build continues in the next stage"
+    exit 3
+  fi
+  [[ "$status" == 0 ]] || exit "$status"
+else
+  "${ninja[@]}"
+fi
 
 apk="$OUT_DIR/apks/ChromePublic.apk"
 [[ -f "$apk" ]] || die "build finished without $apk"

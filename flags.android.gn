@@ -16,6 +16,7 @@ is_chrome_branded = false  # Chromium branding; Google Chrome branding needs int
 enable_chrome_android_internal = false  # Never import //clank (Google-internal); default is already false without checkout_src_internal.
 android_channel = "stable"  # Release channel: no StrictMode checks, no stack_unwinder module, no <profileable shell>, version_info channel STABLE. Its default package suffix (.stable) is overridden below.
 use_remoteexec = false  # No Google RBE/reclient on our builder (default false; explicit for CI reproducibility).
+use_siso = false  # Plain ninja: decides by timestamps, so a build interrupted at a CI job time limit resumes predictably in the next job (scripts/ci-stage.sh).
 android_static_analysis = "off"  # Disables Android lint / errorprone / bytecode checks (official default is already "off"; "build_server" would need a daemon and asserts on bots).
 is_cfi = false  # Upstream default on Android (CFI is only enabled for linux-x64/ChromeOS); enabling it on Android is untested upstream -> possible runtime CFI crashes. Future hardening item.
 

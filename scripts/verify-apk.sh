@@ -5,8 +5,7 @@ set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
 apk="${1:?usage: verify-apk.sh <apk>}"
-apksigner="$(ls -d "$SRC_DIR"/third_party/android_sdk/public/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1)"
-[[ -x "$apksigner" ]] || die "apksigner not found in the Android SDK of $SRC_DIR"
+apksigner="${APKSIGNER:-$(find_build_tool apksigner)}"
 
 certs="$("$apksigner" verify --verbose --print-certs "$apk")"
 printf '%s\n' "$certs" | grep -E '^(Verified using|Signer #1 certificate (DN|SHA-256))'

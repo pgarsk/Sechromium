@@ -33,3 +33,18 @@ created_files() {
       "$patches_dir/$patch"
   done <"$patches_dir/series"
 }
+
+# Prints the path of an Android SDK build tool (apksigner, zipalign): from
+# the Chromium checkout if present, else from $ANDROID_HOME (GitHub runners).
+find_build_tool() {
+  local name="$1" dir found=""
+  for dir in "$SRC_DIR/third_party/android_sdk/public/build-tools" \
+             "${ANDROID_HOME:-/nonexistent}/build-tools" \
+             "${ANDROID_SDK_ROOT:-/nonexistent}/build-tools"; do
+    [[ -d "$dir" ]] || continue
+    found="$(ls -d "$dir"/*/"$name" 2>/dev/null | sort -V | tail -n1)"
+    [[ -n "$found" ]] && break
+  done
+  [[ -x "$found" ]] || die "$name not found (Chromium checkout or ANDROID_HOME)"
+  printf '%s\n' "$found"
+}

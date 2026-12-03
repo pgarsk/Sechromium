@@ -42,7 +42,30 @@ Abweichungen von ungoogled-chromium:
 - **Kein Binary-Pruning.** Der Android-Build braucht die vorgebauten SDK-, NDK- und Build-Tools, die das Pruning löschen würde.
 - **Voller gclient-Checkout statt Tarball.** Das Tarball enthält die Android-Abhängigkeiten nicht.
 
-## Release über GitHub Actions
+## Build über GitHub Actions
+
+Das Repo muss **öffentlich** sein. Dann sind die Standard-Runner kostenlos: 4 Kerne, 16 GB RAM, 6 h pro Job. Ein Chromium-Build dauert dort deutlich länger als 6 h. Deshalb baut `.github/workflows/build.yml` in einer **Kette von bis zu 12 Stufen** (`build-stage.yml`):
+
+1. Jede Stufe holt die Quellen, patcht und stellt `out/` aus dem Zustand der vorigen Stufe wieder her.
+2. Ninja baut bis kurz vor dem Job-Limit und bricht dann sauber ab.
+3. `out/` wird als Artefakt `state-<version>-<config>-<stufe>` gesichert, zstd-komprimiert in Teilen zu 3 GB und 7 Tage aufbewahrt.
+4. Die nächste Stufe macht dort weiter. Damit Ninja nicht alles neu baut, normalisiert `scripts/ci-stage.sh` die Zeitstempel. Nur Dateien, deren Patch sich geändert hat, gelten als neu.
+
+Erwartung: Der erste vollständige Build braucht etwa 1–1,5 Tage, also 5–8 Stufen. Spätere Builds setzen am letzten Zustand an (`resume: latest`). Bei unveränderter Chromium-Version sind sie dann deutlich schneller.
+
+Der Build-Zustand ist öffentlich herunterladbar und enthält deshalb **keine Secrets**. Signiert wird ausschließlich im Job `publish` von `release.yml`.
+
+### Test-Build
+
+Actions › **Build** › Run workflow:
+- `official`: aus (Standard). Dann wird ohne LTO und ohne Debug-Infos gebaut. Ein offizieller Build mit ThinLTO braucht mehr RAM, als Standard-Runner haben.
+- `resume`: `latest` setzt am neuesten passenden Zustand an, `none` baut von vorn, eine Run-ID wählt einen bestimmten Lauf.
+
+Die APK liegt als Artefakt `sechromium-test-<commit>-apk` am Lauf. Sie ist mit dem öffentlichen Debug-Key signiert und nur zum Testen gedacht.
+
+Voraussetzung: Der Workflow muss im Default-Branch (`main`) liegen, sonst bietet GitHub „Run workflow“ nicht an.
+
+### Release
 
 `.github/workflows/release.yml` startet **nur** beim Push eines Tags `v*`:
 
@@ -51,31 +74,26 @@ git tag v158.0.8127.107-1 && git push origin v158.0.8127.107-1
 ```
 
 Ablauf:
-1. Job `build` läuft auf dem Runner aus `SECHROMIUM_RUNNER`. Er holt die Quellen, patcht, baut, signiert und verifiziert.
-2. Job `publish` lädt APK und `SHA256SUMS` in das GitHub-Release des Tags. Er läuft auf `ubuntu-latest` und ist der einzige Job mit Schreibrecht.
-
-### Test-Builds
-
-`.github/workflows/test-build.yml` wird manuell gestartet: Actions › Test build › Run workflow. Standardmäßig baut er ohne LTO und ohne Debug-Infos, das ist deutlich schneller. Die Option „official“ baut wie ein Release. Die APK ist mit dem öffentlichen Debug-Key signiert und liegt 14 Tage als Workflow-Artefakt bereit. Schlägt der Build fehl, wird das Build-Log als Artefakt hochgeladen.
-
-### Runner
-
-Die Standard-Runner von GitHub reichen nicht: 14 GB Platte, 6 h Job-Limit. Ein offizieller arm64-Build braucht auf 16 Kernen etwa 6–10 h. Optionen:
-- **Self-hosted Runner (Default):** Linux x86-64, ≥16 Kerne, ≥32 GB RAM, ≥300 GB SSD. Mit `SECHROMIUM_WORK_DIR` auf einer festen Platte bleibt der Checkout erhalten. Folge-Releases sparen dadurch Download und einen Großteil des Builds. Nur in privaten Repos verwenden: Fremd-PRs dürfen keinen Code auf dem Runner ausführen.
-- **GitHub Larger Runner:** Labels per `SECHROMIUM_RUNNER` setzen, z. B. `["ubuntu-24.04-64core"]`. Dafür sind ausreichend Platte und das 6-h-Limit zu prüfen.
+1. `check` prüft, ob die Signatur-Secrets gesetzt sind.
+2. `build` ruft `build.yml` auf (Stufenkette, Version = Tag).
+3. `publish` lädt die APK und signiert sie neu mit `scripts/sign-apk.sh` (apksigner, v2/v3). Danach prüft der Job die Signatur, schreibt `SHA256SUMS` und lädt beides in das GitHub-Release. Nur dieser Job hat Schreibrecht und Zugriff auf den Keystore.
 
 ### Secrets und Variablen
 
 | Name | Art | Zweck |
 |---|---|---|
 | `SECHROMIUM_KEYSTORE_BASE64` | Secret | Release-Keystore, `base64 -w0 release.keystore` |
-| `SECHROMIUM_KEYSTORE_PASSWORD` | Secret | Passwort für Keystore **und** Key; der Chromium-Build kennt nur eines |
+| `SECHROMIUM_KEYSTORE_PASSWORD` | Secret | Keystore-Passwort |
+| `SECHROMIUM_KEY_PASSWORD` | Secret | Key-Passwort (optional, Default: Keystore-Passwort) |
 | `SECHROMIUM_KEY_ALIAS` | Secret | Alias des Keys |
 | `SECHROMIUM_CERT_SHA256` | Variable | Erwarteter SHA-256 des Signaturzertifikats (empfohlen) |
-| `SECHROMIUM_RUNNER` | Variable | Runner-Labels als JSON |
-| `SECHROMIUM_WORK_DIR` | Variable | Persistentes Arbeitsverzeichnis |
-| `SECHROMIUM_TIMEOUT_MINUTES` | Variable | Job-Timeout, Default 2160 |
-| `SECHROMIUM_INSTALL_BUILD_DEPS` | Variable | `1`: Systempakete per `install-build-deps.sh` installieren (sudo) |
+| `SECHROMIUM_RELEASE_OFFICIAL` | Variable | `true`: Release als offizieller Build (nur mit großem Runner) |
+| `SECHROMIUM_RUNNER` | Variable | Runner-Labels als JSON, Default `"ubuntu-latest"` |
+| `SECHROMIUM_STAGE_MINUTES` | Variable | Laufzeit pro Stufe, Default 350 |
+| `SECHROMIUM_WORK_DIR` | Variable | Nur self-hosted: persistentes Arbeitsverzeichnis |
+| `SECHROMIUM_INSTALL_BUILD_DEPS` | Variable | Nur self-hosted: `1` installiert Systempakete (sudo) |
+
+Self-hosted Runner mit mindestens 16 Kernen, 32 GB RAM und 300 GB SSD bauen in einer Stufe durch. Für ein öffentliches Repo sind sie aber riskant: Fremd-PRs könnten Code darauf ausführen.
 
 Keystore erzeugen (einmalig, **sicher aufbewahren**). Ohne denselben Key sind keine Updates über die installierte App möglich:
 
