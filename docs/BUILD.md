@@ -54,6 +54,10 @@ Ablauf:
 1. Job `build` läuft auf dem Runner aus `SECHROMIUM_RUNNER`. Er holt die Quellen, patcht, baut, signiert und verifiziert.
 2. Job `publish` lädt APK und `SHA256SUMS` in das GitHub-Release des Tags. Er läuft auf `ubuntu-latest` und ist der einzige Job mit Schreibrecht.
 
+### Test-Builds
+
+`.github/workflows/test-build.yml` wird manuell gestartet: Actions › Test build › Run workflow. Standardmäßig baut er ohne LTO und ohne Debug-Infos, das ist deutlich schneller. Die Option „official“ baut wie ein Release. Die APK ist mit dem öffentlichen Debug-Key signiert und liegt 14 Tage als Workflow-Artefakt bereit. Schlägt der Build fehl, wird das Build-Log als Artefakt hochgeladen.
+
 ### Runner
 
 Die Standard-Runner von GitHub reichen nicht: 14 GB Platte, 6 h Job-Limit. Ein offizieller arm64-Build braucht auf 16 Kernen etwa 6–10 h. Optionen:

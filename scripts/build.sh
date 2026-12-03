@@ -8,15 +8,20 @@ source "$(dirname "$0")/env.sh"
 [[ -f "$SRC_DIR/.sechromium-patched" ]] || die "run scripts/apply-patches.sh first"
 
 mkdir -p "$OUT_DIR"
+# Later assignments win: flags.android.gn overrides ungoogled's flags.gn and
+# EXTRA_GN_ARGS overrides both. GN rejects duplicate assignments, so only the
+# last assignment of each (single-line) arg is kept.
+# Comments are stripped from the flag files only, so values in
+# EXTRA_GN_ARGS (e.g. a keystore password) may contain "#".
 {
-  cat "$UNGOOGLED_DIR/flags.gn"
-  echo
-  cat "$REPO_DIR/flags.android.gn"
+  { cat "$UNGOOGLED_DIR/flags.gn"; echo; cat "$REPO_DIR/flags.android.gn"; echo; } | sed 's/[[:space:]]*#.*$//'
   if [[ -n "${EXTRA_GN_ARGS:-}" ]]; then
-    echo
     printf '%s\n' "$EXTRA_GN_ARGS"
   fi
-} >"$OUT_DIR/args.gn"
+} | awk -F= '
+  NF >= 2 { key = $1; gsub(/[[:space:]]/, "", key); last[key] = $0; order[key] = ++n }
+  END { for (k in order) print order[k] "\t" last[k] }' |
+  sort -n | cut -f2- >"$OUT_DIR/args.gn"
 chmod 600 "$OUT_DIR/args.gn"
 
 log "gn gen $OUT_DIR"

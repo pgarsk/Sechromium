@@ -1,0 +1,70 @@
+name: Test build
+
+# Manually started build for compile rounds and device tests. The APK is
+# signed with the public Chromium debug key and only kept as a workflow
+# artifact (not a release). Releases come only from v* tags (release.yml).
+on:
+  workflow_dispatch:
+    inputs:
+      official:
+        description: 'Official build (ThinLTO, like a release; much slower)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build test APK
+    runs-on: ${{ fromJSON(vars.SECHROMIUM_RUNNER || '["self-hosted","linux","x64"]') }}
+    timeout-minutes: ${{ fromJSON(vars.SECHROMIUM_TIMEOUT_MINUTES || '2160') }}
+    env:
+      WORK_DIR: ${{ vars.SECHROMIUM_WORK_DIR || format('{0}/../sechromium-work', github.workspace) }}
+      # Separate out dir, so test builds never mix with release builds.
+      OUT_DIR_NAME: ${{ inputs.official && 'Test-Official' || 'Test' }}
+      SECHROMIUM_VERSION: test-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Fetch sources
+        env:
+          INSTALL_BUILD_DEPS: ${{ vars.SECHROMIUM_INSTALL_BUILD_DEPS || '0' }}
+        run: scripts/fetch-source.sh
+
+      - name: Apply patches
+        run: scripts/apply-patches.sh
+
+      - name: Build
+        env:
+          OFFICIAL: ${{ inputs.official }}
+        run: |
+          set -o pipefail
+          export OUT_DIR="$WORK_DIR/chromium/src/out/$OUT_DIR_NAME"
+          if [[ "$OFFICIAL" != true ]]; then
+            # Faster compile rounds: no LTO, no debug info.
+            export EXTRA_GN_ARGS='is_official_build = false
+          symbol_level = 0
+          blink_symbol_level = 0
+          v8_symbol_level = 0'
+          fi
+          scripts/build.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sechromium-test-apk
+          path: ${{ env.WORK_DIR }}/dist/Sechromium-test-${{ github.sha }}-arm64.apk
+          if-no-files-found: error
+          retention-days: 14
