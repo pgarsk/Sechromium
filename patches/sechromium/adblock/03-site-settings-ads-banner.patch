@@ -1,0 +1,37 @@
+Sechromium built-in ad blocker, part 3: Android Site settings.
+
+With the built-in ad blocker, every http(s) site is reported as "activated"
+so that the per-site Ads permission is always shown. Never show the
+informational banner "This site shows intrusive or misleading ads" in the
+single-site settings page, since it would appear on every site.
+
+diff --git a/components/browser_ui/site_settings/android/java/src/org/chromium/components/browser_ui/site_settings/SingleWebsiteSettings.java b/components/browser_ui/site_settings/android/java/src/org/chromium/components/browser_ui/site_settings/SingleWebsiteSettings.java
+index 6f0fc2b..42974fb 100644
+--- a/components/browser_ui/site_settings/android/java/src/org/chromium/components/browser_ui/site_settings/SingleWebsiteSettings.java
++++ b/components/browser_ui/site_settings/android/java/src/org/chromium/components/browser_ui/site_settings/SingleWebsiteSettings.java
+@@ -1302,19 +1302,12 @@ public class SingleWebsiteSettings extends BaseSiteSettingsFragment
+ 
+     @RequiresNonNull({"mSite"})
+     private void setUpAdsInformationalBanner() {
+-        // Add the informational banner which shows at the top of the UI if ad blocking is
+-        // activated on this site.
+-        boolean adBlockingActivated =
+-                SiteSettingsCategory.adsCategoryEnabled()
+-                        && WebsitePreferenceBridge.getAdBlockingActivated(
+-                                getBrowserContextHandle(), mSite.getAddress().getOrigin())
+-                        && findPreference(assumeNonNull(getPreferenceKey(ContentSettingsType.ADS)))
+-                                != null;
+-
+-        if (!adBlockingActivated) {
+-            removePreferenceSafely(PREF_INTRUSIVE_ADS_INFO);
+-            removePreferenceSafely(PREF_INTRUSIVE_ADS_INFO_DIVIDER);
+-        }
++        // Sechromium: the built-in ad blocker reports every http(s) site as "activated" so that
++        // the per-site Ads toggle is always available. The informational banner would then claim
++        // that every site "shows intrusive or misleading ads", which is wrong, so it is never
++        // shown.
++        removePreferenceSafely(PREF_INTRUSIVE_ADS_INFO);
++        removePreferenceSafely(PREF_INTRUSIVE_ADS_INFO_DIVIDER);
+     }
+ 
+     @RequiresNonNull({"mSite"})

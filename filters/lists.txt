@@ -1,0 +1,60 @@
+# Sechromium built-in ad blocker: filter lists compiled into the browser.
+#
+# Consumed by scripts/build-filterlists.sh, which downloads every list below,
+# reduces it to the network rules that Chromium's subresource filter can
+# enforce (cosmetic/scriptlet rules and uBO-only options such as redirect=,
+# removeparam, csp=, to=, denyallow= are dropped), and converts the result
+# with components/subresource_filter/tools:ruleset_converter into
+# chrome/browser/resources/sechromium_adblock/unindexed_ruleset.pb.
+#
+# Format: one https:// URL per line. Empty lines and lines starting with '#'
+# are ignored. Order does not matter (all lists end up in one ruleset;
+# exception rules (@@) apply across lists). uBO "!#include" directives are
+# followed only within the same host and directory as the including list.
+#
+# Licenses: these lists are NOT BSD licensed. The generated ruleset is a
+# derived work and the APK must carry their notices (see the per-list notes
+# and scripts/build-filterlists.sh, which writes SOURCES.txt next to the
+# ruleset).
+
+# EasyList: the primary ad blocking list (ad servers, ad paths, ad frames).
+# Maintained by the EasyList authors. License: GPLv3 or CC BY-SA 3.0 (dual).
+https://easylist.to/easylist/easylist.txt
+
+# EasyPrivacy: tracking scripts, pixels, beacons and analytics endpoints.
+# Maintained by the EasyList authors. License: GPLv3 or CC BY-SA 3.0 (dual).
+https://easylist.to/easylist/easyprivacy.txt
+
+# uBlock filters: uBlock Origin's own ad list, complements EasyList (many
+# entries are cosmetic or redirect rules and are dropped; the plain network
+# rules are kept). License: GPLv3.
+https://ublockorigin.github.io/uAssets/filters/filters.min.txt
+
+# uBlock filters - Privacy: additional trackers not (yet) in EasyPrivacy.
+# License: GPLv3.
+https://ublockorigin.github.io/uAssets/filters/privacy.min.txt
+
+# uBlock filters - Badware risks: scam, fake download and malvertising hosts.
+# Only sub-resource loads from these hosts are blocked; their $document rules
+# (warning page for top-level navigations) cannot be enforced by the
+# subresource filter. License: GPLv3.
+https://ublockorigin.github.io/uAssets/filters/badware.min.txt
+
+# uBlock filters - Resource abuse: in-browser cryptocurrency miners.
+# License: GPLv3.
+https://ublockorigin.github.io/uAssets/filters/resource-abuse.txt
+
+# uBlock filters - Unbreak: exception rules (@@) that fix sites broken by
+# the lists above. Strongly recommended when EasyList/EasyPrivacy are used.
+# License: GPLv3.
+https://ublockorigin.github.io/uAssets/filters/unbreak.min.txt
+
+# uBlock filters - Quick fixes: short-lived fixes, mostly cosmetic/scriptlet
+# rules (dropped); the few network rules and exceptions are kept.
+# License: GPLv3.
+https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt
+
+# Peter Lowe's Ad and tracking server list: hostname list in Adblock Plus
+# format (||host^). By Peter Lowe, https://pgl.yoyo.org/adservers/ ; free to
+# use, see the site for the exact terms (no formal open source license).
+https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext

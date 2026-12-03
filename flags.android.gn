@@ -1,0 +1,55 @@
+# Sechromium Android GN args (Chromium 158.0.8127.107 / ungoogled-chromium 158.0.8127.107-1).
+# Append AFTER ungoogled-chromium's flags.gn; later assignments override earlier ones.
+# Build target: //chrome/android:chrome_public_apk -> <out>/apks/ChromePublic.apk (arm64-v8a only).
+# Every ungoogled flags.gn arg was checked for Android; all are kept unchanged (notes per arg at the end).
+
+# --- Target platform ---------------------------------------------------------
+target_os = "android"  # Android build; needs a gclient checkout with target_os=["android"] (config.gni asserts checkout_android).
+target_cpu = "arm64"  # arm64 phones; chrome_public_apk is then a 64-bit-only APK (arm64-v8a, libchrome.so for arm64).
+enable_android_secondary_abi = false  # Official builds default this to true (adds a 32-bit arm toolchain); chrome_public_apk never uses it, so skip it: faster gn gen, no accidental 32-bit builds, no AFDO profile needed for the arm32 toolchain.
+
+# --- Release configuration ---------------------------------------------------
+is_official_build = true  # Release build as ungoogled does (ThinLTO, no DCHECKs, R8, android_static_analysis defaults to "off").
+is_debug = false  # Required by is_official_build (BUILDCONFIG defaults is_debug = !is_official_build; set explicitly).
+is_component_build = false  # Required by official builds and by enable_resource_allowlist_generation (default on for official Android).
+is_chrome_branded = false  # Chromium branding; Google Chrome branding needs internal resources that are not available.
+enable_chrome_android_internal = false  # Never import //clank (Google-internal); default is already false without checkout_src_internal.
+android_channel = "stable"  # Release channel: no StrictMode checks, no stack_unwinder module, no <profileable shell>, version_info channel STABLE. Its default package suffix (.stable) is overridden below.
+use_remoteexec = false  # No Google RBE/reclient on our builder (default false; explicit for CI reproducibility).
+android_static_analysis = "off"  # Disables Android lint / errorprone / bytecode checks (official default is already "off"; "build_server" would need a daemon and asserts on bots).
+is_cfi = false  # Upstream default on Android (CFI is only enabled for linux-x64/ChromeOS); enabling it on Android is untested upstream -> possible runtime CFI crashes. Future hardening item.
+
+# --- Package / app identity --------------------------------------------------
+chrome_public_manifest_package = "org.sechromium.browser"  # Manifest package so Sechromium installs alongside other Chromium builds; all authorities/permissions in the manifest derive from it.
+
+# --- Debug info (build time vs. crash symbolization) -------------------------
+symbol_level = 1  # Official default is 2 (huge, slow ThinLTO links); 1 keeps line tables in lib.unstripped/libchrome.so for symbolizing tombstones.
+blink_symbol_level = 0  # Blink debug info off to cut link time/disk.
+v8_symbol_level = 0  # V8 debug info off to cut link time/disk.
+
+# --- Media -------------------------------------------------------------------
+proprietary_codecs = true  # Enable MP4/H.264/AAC demuxing; without it most web video fails on Android. Patent-licensing decision for the distributor.
+ffmpeg_branding = "Chrome"  # FFmpeg config with the proprietary codecs (third_party/ffmpeg/chromium/config/Chrome/android/arm64 exists).
+
+# --- Release signing (do NOT commit secrets; pass from CI or re-sign the APK with apksigner) ---
+# android_keystore_path = "//path/to/sechromium-release.keystore"  # Default is the public chromium-debug.keystore -> anyone could sign "updates". Use a private key for releases.
+# android_keystore_name = "sechromium"  # Key alias inside the keystore.
+# android_keystore_password = "<from CI secret>"  # Never hard-code; inject at CI time.
+
+# --- ungoogled flags.gn on Android (kept as-is, no override needed) ----------
+# chrome_pgo_phase=0                     valid (build/config/compiler/pgo/pgo.gni); no PGO profile download needed. arm64 is_high_end_android -> no AFDO profile/orderfile needed either.
+# clang_use_chrome_plugins=false         valid on all platforms.
+# disable_fieldtrial_testing_config=true valid (components/variations/service).
+# enable_hangout_services_extension=false valid; Android default is already false (enable_src_internal).
+# enable_mdns=false                      valid; Android default is already false (only desktop-Android extensions enable it).
+# enable_remoting=false                  valid; Android default is already false.
+# enable_reporting=false                 valid (net/features.gni); no Android-only code depends on the Reporting API.
+# enable_service_discovery=false         valid; Android default is already false (= enable_mdns).
+# enable_widevine=true                   valid; Android default is already true and uses the platform MediaDrm (no library CDM, no internal deps).
+# exclude_unwind_tables=true             valid; arm64 Android forces frame pointers, base unwinds with them (base/debug/stack_trace_android.cc). Debuggerd tombstones get less precise; set false if crash debugging matters more than APK size.
+# google_api_key/google_default_client_* = "" valid.
+# safe_browsing_mode=0                   KEPT: ungoogled's patches (fix-building-without-safebrowsing etc.) assume mode 0 and remove code unconditionally, so mode 2 (Android default) would likely not compile either. Mode 0 on Android is NOT built by upstream bots -> top compile risk, see notes.
+# treat_warnings_as_errors=false         valid (also makes Java/R8 warnings non-fatal).
+# use_official_google_api_keys=false     valid.
+# use_unofficial_version_number=false    valid.
+# v8_drumbrake_bounds_checks=true        valid; Android default is already true.
