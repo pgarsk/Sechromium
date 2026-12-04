@@ -578,10 +578,10 @@ index 0000000..f087752
 +#endif  // CHROME_BROWSER_SSL_SECHROMIUM_STRICT_TLS_H_
 diff --git a/chrome/browser/ssl/sechromium_strict_tls_blocking_page.cc b/chrome/browser/ssl/sechromium_strict_tls_blocking_page.cc
 new file mode 100644
-index 0000000..9ee0936
+index 0000000..7bf9ece
 --- /dev/null
 +++ b/chrome/browser/ssl/sechromium_strict_tls_blocking_page.cc
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,206 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -647,7 +647,8 @@ index 0000000..9ee0936
 +              ->GetPrefs(),
 +          g_browser_process->GetApplicationLocale(),
 +          GURL(chrome::kChromeUINewTabURL),
-+          ChromeSettingsPageHelper::CreateChromeSettingsPageHelper()),
++          security_interstitials::ChromeSettingsPageHelper::
++              CreateChromeSettingsPageHelper()),
 +      web_contents_(web_contents->GetWeakPtr()),
 +      request_url_(request_url),
 +      version_(version),
