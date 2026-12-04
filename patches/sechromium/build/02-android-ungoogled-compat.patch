@@ -15,6 +15,12 @@ available, or an API whose signature an ungoogled patch changed:
 - Notifications: the suspicious-notification "show original" metrics need
   Safe Browsing.
 - RLZ: pings are disabled and report failure without a network request.
+- Link: the Safe Browsing prefs, file type policies and Android dialogs
+  are not built, so their callers take the "Safe Browsing off" path: the
+  Java bridge reports no protection, unmanaged and no extended reporting
+  and ignores changes; the dialog callbacks, the Enhanced Safe Browsing tip,
+  the real-time allowlist component, enterprise file uploads and password
+  reuse lookups do nothing; the settings links on interstitials open nothing.
 diff --git a/chrome/browser/android/rlz/rlz_ping_handler.cc b/chrome/browser/android/rlz/rlz_ping_handler.cc
 index d00cead..f71c4ff 100644
 --- a/chrome/browser/android/rlz/rlz_ping_handler.cc
@@ -117,6 +123,54 @@ index d00cead..f71c4ff 100644
  }
  
  void RlzPingHandler::OnSimpleLoaderComplete(
+diff --git a/chrome/browser/component_updater/BUILD.gn b/chrome/browser/component_updater/BUILD.gn
+index 7cb65a1..09a7469 100644
+--- a/chrome/browser/component_updater/BUILD.gn
++++ b/chrome/browser/component_updater/BUILD.gn
+@@ -178,6 +178,7 @@ source_set("impl") {
+     "//components/privacy_sandbox:features",
+     "//components/privacy_sandbox/privacy_sandbox_attestations",
+     "//components/private_verification_tokens/common:private_verification_tokens_issuer_config",
++    "//components/safe_browsing:buildflags",
+     "//components/safe_browsing/core/common:features",
+     "//components/search",
+     "//components/security_interstitials/content:security_interstitial_page",
+diff --git a/chrome/browser/component_updater/registration.cc b/chrome/browser/component_updater/registration.cc
+index ec23bd3..d50b841 100644
+--- a/chrome/browser/component_updater/registration.cc
++++ b/chrome/browser/component_updater/registration.cc
+@@ -45,6 +45,7 @@
+ #include "components/component_updater/installer_policies/safety_tips_component_installer.h"
+ #include "components/on_device_translation/buildflags/buildflags.h"
+ #include "components/prefs/pref_service.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/core/common/features.h"
+ #include "device/vr/buildflags/buildflags.h"
+ #include "extensions/buildflags/buildflags.h"
+@@ -63,9 +64,9 @@
+ #include "chrome/browser/component_updater/dynamic_patch_component_installer.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) && BUILDFLAG(SAFE_BROWSING_DB_REMOTE)
+ #include "chrome/browser/component_updater/real_time_url_checks_allowlist_component_installer.h"
+-#endif  // BUILDFLAG(IS_ANDROID)
++#endif  // BUILDFLAG(IS_ANDROID) && BUILDFLAG(SAFE_BROWSING_DB_REMOTE)
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/component_updater/dictation_connector_component_installer.h"
+@@ -200,9 +201,9 @@ void RegisterComponentsForUpdate() {
+   RegisterZxcvbnDataComponent(cus);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) && BUILDFLAG(SAFE_BROWSING_DB_REMOTE)
+   RegisterRealTimeUrlChecksAllowlistComponent(cus);
+-#endif  // BUIDLFLAG(IS_ANDROID)
++#endif  // BUILDFLAG(IS_ANDROID) && BUILDFLAG(SAFE_BROWSING_DB_REMOTE)
+ 
+ 
+   RegisterCommerceHeuristicsComponent(cus);
 diff --git a/chrome/browser/download/chrome_download_manager_delegate.cc b/chrome/browser/download/chrome_download_manager_delegate.cc
 index f3de2f1..b0771a6 100644
 --- a/chrome/browser/download/chrome_download_manager_delegate.cc
@@ -179,6 +233,114 @@ index b7acba8..535d1d2 100644
  }
  
  safe_browsing::SafeBrowsingNavigationObserverManager*
+diff --git a/chrome/browser/enterprise/connectors/analysis/files_request_handler.cc b/chrome/browser/enterprise/connectors/analysis/files_request_handler.cc
+index e445917..5b6bf0c 100644
+--- a/chrome/browser/enterprise/connectors/analysis/files_request_handler.cc
++++ b/chrome/browser/enterprise/connectors/analysis/files_request_handler.cc
+@@ -15,6 +15,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/no_destructor.h"
+ #include "base/notreached.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/threading/thread_restrictions.h"
+ #include "chrome/browser/enterprise/connectors/common.h"
+@@ -30,6 +31,7 @@
+ #include "components/enterprise/connectors/core/reporting_constants.h"
+ #include "components/file_access/scoped_file_access.h"
+ #include "components/file_access/scoped_file_access_delegate.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/content/browser/web_ui/web_ui_content_info_singleton.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -229,6 +231,23 @@ void FilesRequestHandler::ReportWarningBypass(
+ }
+ 
+ bool FilesRequestHandler::UploadDataImpl() {
++#if !BUILDFLAG(SAFE_BROWSING_AVAILABLE)
++  // File analysis requests are not built without Safe Browsing. Every file is
++  // handled as a failed upload, so the policy's default action applies.
++  if (!paths_.empty()) {
++    const AnalysisSettings& settings =
++        handler_->content_analysis_info()->settings();
++    for (auto& result : results_) {
++      result = CalculateRequestHandlerResult(
++          settings, ScanRequestUploadResult::kUploadFailure,
++          ContentAnalysisResponse());
++    }
++    unreported_files_.clear();
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(std::move(callback_), std::move(results_)));
++    return true;
++  }
++#else
+   if (!paths_.empty()) {
+     std::vector<safe_browsing::FileOpeningJob::FileOpeningTask> tasks(
+         paths_.size());
+@@ -243,6 +262,7 @@ bool FilesRequestHandler::UploadDataImpl() {
+ 
+     return true;
+   }
++#endif  // !BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ 
+   // If zero files were passed to the FilesRequestHandler, we call the callback
+   // directly.
+@@ -258,6 +278,7 @@ std::unique_ptr<FileAnalysisRequestBase> FilesRequestHandler::CreateFileRequest(
+     base::OnceCallback<void(const BinaryUploadRequest&)>
+         request_start_callback) {
+   CHECK_LT(index, paths_.size(), base::NotFatalUntil::M161);
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   base::FilePath path = paths_[index];
+   return std::make_unique<safe_browsing::FileAnalysisRequest>(
+       settings, path, path.BaseName(),
+@@ -266,6 +287,10 @@ std::unique_ptr<FileAnalysisRequestBase> FilesRequestHandler::CreateFileRequest(
+       std::move(request_start_callback),
+       /* is_obfuscated */ false,
+       /* force_sync_hash_computation */ false);
++#else
++  // UploadDataImpl() does not prepare file requests in this configuration.
++  NOTREACHED();
++#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ }
+ 
+ void FilesRequestHandler::UpdateRequestHandlerResult(
+diff --git a/chrome/browser/interstitials/chrome_settings_page_helper.cc b/chrome/browser/interstitials/chrome_settings_page_helper.cc
+index 86a8824..9321bc4 100644
+--- a/chrome/browser/interstitials/chrome_settings_page_helper.cc
++++ b/chrome/browser/interstitials/chrome_settings_page_helper.cc
+@@ -13,7 +13,9 @@
+ #include "content/public/browser/web_contents.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ #include "chrome/browser/safe_browsing/android/safe_browsing_settings_navigation_android.h"
++#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ #include "components/safe_browsing/core/common/safe_browsing_settings_metrics.h"
+ #else
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -33,9 +35,11 @@ ChromeSettingsPageHelper::CreateChromeSettingsPageHelper() {
+ void ChromeSettingsPageHelper::OpenEnhancedProtectionSettings(
+     content::WebContents* web_contents) const {
+ #if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   safe_browsing::ShowSafeBrowsingSettings(
+       web_contents->GetTopLevelNativeWindow(),
+       safe_browsing::SettingsAccessPoint::kSecurityInterstitial);
++#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ #else
+   // In rare circumstances, this happens outside of a Browser, better ignore
+   // than crash.
+@@ -70,8 +74,10 @@ void ChromeSettingsPageHelper::OpenEnhancedProtectionSettingsWithIph(
+ #if BUILDFLAG(IS_ANDROID)
+ void ChromeSettingsPageHelper::OpenAdvancedProtectionSettings(
+     content::WebContents& web_contents) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   safe_browsing::ShowAdvancedProtectionSettings(
+       web_contents.GetTopLevelNativeWindow());
++#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ }
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
 diff --git a/chrome/browser/interstitials/enterprise_util.cc b/chrome/browser/interstitials/enterprise_util.cc
 index 4e70fd0..64e6db6 100644
 --- a/chrome/browser/interstitials/enterprise_util.cc
@@ -202,6 +364,45 @@ index 4e70fd0..64e6db6 100644
        referrer_chain, tab_title);
  
  #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+diff --git a/chrome/browser/notifications/BUILD.gn b/chrome/browser/notifications/BUILD.gn
+index a6430a8..e3b0629 100644
+--- a/chrome/browser/notifications/BUILD.gn
++++ b/chrome/browser/notifications/BUILD.gn
+@@ -206,6 +206,7 @@ source_set("impl") {
+     "//components/content_settings/browser",
+     "//components/content_settings/core/browser",
+     "//components/pref_registry",
++    "//components/safe_browsing:buildflags",
+     "//components/safe_browsing/content/browser/notification_content_detection",
+     "//components/safe_browsing/core/browser:safe_browsing_metrics_collector",
+     "//components/safe_browsing/core/common:features",
+diff --git a/chrome/browser/notifications/notification_platform_bridge_android.cc b/chrome/browser/notifications/notification_platform_bridge_android.cc
+index 0621d77..efbef04 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_android.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_android.cc
+@@ -37,6 +37,7 @@
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
+ #include "components/content_settings/core/common/pref_names.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/content/browser/notification_content_detection/notification_content_detection_constants.h"
+ #include "components/safe_browsing/core/common/features.h"
+ #include "components/url_formatter/url_formatter.h"
+@@ -485,12 +486,14 @@ void NotificationPlatformBridgeAndroid::AlwaysAllowNotifications(
+       base::Value(
+           base::DictValue().Set(safe_browsing::kIsAllowlistedByUserKey, true)));
+ 
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   safe_browsing::NotificationContentDetectionUkmUtil::
+       RecordSuspiciousNotificationInteractionUkm(
+           static_cast<int>(
+               safe_browsing::SuspiciousNotificationWarningInteractions::
+                   kAlwaysAllow),
+           url, notification_id, profile);
++#endif
+ 
+   // Send a new notification to tell the user that Chrome will no longer hide
+   // notifications from `url`.
 diff --git a/chrome/browser/notifications/persistent_notification_handler.cc b/chrome/browser/notifications/persistent_notification_handler.cc
 index 0a3baa5..52d7073 100644
 --- a/chrome/browser/notifications/persistent_notification_handler.cc
@@ -224,6 +425,400 @@ index 0a3baa5..52d7073 100644
  }
  
  void PersistentNotificationHandler::OnMaybeReport(
+diff --git a/chrome/browser/notifications/scheduler/tips_agent_android.cc b/chrome/browser/notifications/scheduler/tips_agent_android.cc
+index 9598f45..89de011 100644
+--- a/chrome/browser/notifications/scheduler/tips_agent_android.cc
++++ b/chrome/browser/notifications/scheduler/tips_agent_android.cc
+@@ -29,6 +29,7 @@
+ #include "components/browsing_data/core/pref_names.h"
+ #include "components/omnibox/browser/omnibox_prefs.h"
+ #include "components/prefs/pref_service.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+ #include "components/segmentation_platform/public/constants.h"
+ #include "components/segmentation_platform/public/segmentation_platform_service.h"
+@@ -115,6 +116,12 @@ void TipsAgentAndroid::RunGetClassificationResultCallback(
+   const std::string& action_label = result.ordered_labels[0];
+   tips::TipsNotificationsFeatureType feature_type =
+       GetFeatureType(action_label);
++#if !BUILDFLAG(SAFE_BROWSING_AVAILABLE)
++  if (feature_type ==
++      tips::TipsNotificationsFeatureType::kEnhancedSafeBrowsing) {
++    return;
++  }
++#endif
+ 
+   notifications::ScheduleParams schedule_params = GetCurrentScheduleParams();
+ 
+@@ -173,9 +180,13 @@ void TipsAgentAndroid::ScheduleNewNotification(
+ 
+   // V1 Tips: ESB, Quick Delete, Google Lens, Bottom Omnibox
+ 
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   bool is_enhanced_safe_browsing =
+       safe_browsing::GetSafeBrowsingState(*pref_service) ==
+       safe_browsing::SafeBrowsingState::ENHANCED_PROTECTION;
++#else
++  bool is_enhanced_safe_browsing = false;
++#endif
+   input_context->metadata_args.emplace(
+       segmentation_platform::kEnhancedSafeBrowsingStatus,
+       segmentation_platform::processing::ProcessedValue(
+@@ -206,8 +217,13 @@ void TipsAgentAndroid::ScheduleNewNotification(
+       segmentation_platform::processing::ProcessedValue(
+           bottom_omnibox_ever_used));
+ 
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   bool enhanced_safe_browsing_tip_shown =
+       pref_service->GetBoolean(tips::prefs::kAndroidTipNotificationShownESB);
++#else
++  // Report the tip as already shown so that the ranker never selects it.
++  bool enhanced_safe_browsing_tip_shown = true;
++#endif
+   input_context->metadata_args.emplace(
+       segmentation_platform::kEnhancedSafeBrowsingTipShown,
+       segmentation_platform::processing::ProcessedValue(
+diff --git a/chrome/browser/password_manager/BUILD.gn b/chrome/browser/password_manager/BUILD.gn
+index 6fc67c5..adb9b20 100644
+--- a/chrome/browser/password_manager/BUILD.gn
++++ b/chrome/browser/password_manager/BUILD.gn
+@@ -191,6 +191,7 @@ source_set("impl") {
+     "//components/policy/core/browser",
+     "//components/prefs",
+     "//components/profile_metrics",
++    "//components/safe_browsing:buildflags",
+     "//components/safe_browsing/core/common:features",
+     "//components/sessions",
+     "//components/signin/public/identity_manager",
+diff --git a/chrome/browser/password_manager/android/all_passwords_bottom_sheet_controller.cc b/chrome/browser/password_manager/android/all_passwords_bottom_sheet_controller.cc
+index 8e34870..b476efd 100644
+--- a/chrome/browser/password_manager/android/all_passwords_bottom_sheet_controller.cc
++++ b/chrome/browser/password_manager/android/all_passwords_bottom_sheet_controller.cc
+@@ -23,6 +23,7 @@
+ #include "components/password_manager/core/browser/password_manager_metrics_util.h"
+ #include "components/password_manager/core/browser/password_store/password_form_converters.h"
+ #include "components/password_manager/core/browser/password_store/password_store_interface.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
+@@ -80,8 +81,10 @@ AllPasswordsBottomSheetController::AllPasswordsBottomSheetController(
+   driver_ = driver->AsWeakPtr();
+   frame_origin_ = driver_->GetLastCommittedOrigin();
+   client_ = ChromePasswordManagerClient::FromWebContents(web_contents_);
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   password_reuse_detection_manager_client_ =
+       ChromePasswordReuseDetectionManagerClient::FromWebContents(web_contents_);
++#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ }
+ 
+ AllPasswordsBottomSheetController::~AllPasswordsBottomSheetController() {
+@@ -224,7 +227,10 @@ void AllPasswordsBottomSheetController::FillPassword(
+     return;
+   }
+   driver_->FillIntoFocusedField(true, password);
+-  password_reuse_detection_manager_client_->OnPasswordSelected(password);
++  // Not set when password reuse detection is unavailable.
++  if (password_reuse_detection_manager_client_) {
++    password_reuse_detection_manager_client_->OnPasswordSelected(password);
++  }
+ }
+ 
+ void AllPasswordsBottomSheetController::OnResultFromAllStoresReceived(
+diff --git a/chrome/browser/safe_browsing/android/BUILD.gn b/chrome/browser/safe_browsing/android/BUILD.gn
+index b98e060..78d0dc8 100644
+--- a/chrome/browser/safe_browsing/android/BUILD.gn
++++ b/chrome/browser/safe_browsing/android/BUILD.gn
+@@ -24,6 +24,7 @@ source_set("android") {
+     "//components/password_manager/core/browser/leak_detection",
+     "//components/password_manager/core/common",
+     "//components/prefs",
++    "//components/safe_browsing:buildflags",
+     "//components/safe_browsing/content/browser:safe_browsing_service",
+     "//components/safe_browsing/core/common:safe_browsing_prefs",
+     "//components/safe_browsing/core/common/hashprefix_realtime:hash_realtime_utils",
+diff --git a/chrome/browser/safe_browsing/android/safe_browsing_bridge.cc b/chrome/browser/safe_browsing/android/safe_browsing_bridge.cc
+index 9923e72..883158d 100644
+--- a/chrome/browser/safe_browsing/android/safe_browsing_bridge.cc
++++ b/chrome/browser/safe_browsing/android/safe_browsing_bridge.cc
+@@ -13,33 +13,50 @@
+ #include "chrome/browser/signin/identity_manager_factory.h"  // nogncheck
+ #include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/prefs/pref_service.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/content/browser/safe_browsing_service_interface.h"
+-#include "components/safe_browsing/content/common/file_type_policies.h"
+ #include "components/safe_browsing/core/common/hashprefix_realtime/hash_realtime_utils.h"
+ #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+ #include "content/public/browser/web_contents.h"
+ 
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
++#include "components/safe_browsing/content/common/file_type_policies.h"
++#endif
++
+ // Must come after headers that provide symbols used by @JniType.
+ #include "chrome/browser/safe_browsing/android/jni_headers/SafeBrowsingBridge_jni.h"
+ 
+ namespace safe_browsing {
+ 
++// Without Safe Browsing the entry points below report Safe Browsing as off,
++// unmanaged and without extended reporting; setters are no-ops.
++
+ static int32_t JNI_SafeBrowsingBridge_UmaValueForFile(const std::string& path) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   return safe_browsing::FileTypePolicies::GetInstance()->UmaValueForFile(
+       base::FilePath(path));
++#else
++  return 0;
++#endif
+ }
+ 
+ static bool JNI_SafeBrowsingBridge_GetSafeBrowsingExtendedReportingEnabled(
+     Profile* profile) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   return safe_browsing::IsExtendedReportingEnabled(*profile->GetPrefs());
++#else
++  return false;
++#endif
+ }
+ 
+ static void JNI_SafeBrowsingBridge_SetSafeBrowsingExtendedReportingEnabled(
+     Profile* profile,
+     bool enabled) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   safe_browsing::SetExtendedReportingPrefAndMetric(
+       profile->GetPrefs(), enabled,
+       safe_browsing::SBER_OPTIN_SITE_ANDROID_SETTINGS);
++#endif
+ }
+ 
+ static bool JNI_SafeBrowsingBridge_GetSafeBrowsingExtendedReportingManaged(
+@@ -49,25 +66,37 @@ static bool JNI_SafeBrowsingBridge_GetSafeBrowsingExtendedReportingManaged(
+ }
+ 
+ static int32_t JNI_SafeBrowsingBridge_GetSafeBrowsingState(Profile* profile) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   return static_cast<int32_t>(
+       safe_browsing::GetSafeBrowsingState(*profile->GetPrefs()));
++#else
++  return static_cast<int32_t>(SafeBrowsingState::NO_SAFE_BROWSING);
++#endif
+ }
+ 
+ static void JNI_SafeBrowsingBridge_SetSafeBrowsingState(Profile* profile,
+                                                         int32_t state) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   return safe_browsing::SetSafeBrowsingState(
+       profile->GetPrefs(), static_cast<SafeBrowsingState>(state),
+       /*is_esb_enabled_by_account_integration=*/false);
++#endif
+ }
+ 
+ static void JNI_SafeBrowsingBridge_EnableSafeBrowsingSettingSetLocallyPref(
+     Profile* profile) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   return safe_browsing::EnableSafeBrowsingSettingSetLocallyPref(
+       profile->GetPrefs());
++#endif
+ }
+ 
+ static bool JNI_SafeBrowsingBridge_IsSafeBrowsingManaged(Profile* profile) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   return safe_browsing::IsSafeBrowsingPolicyManaged(*profile->GetPrefs());
++#else
++  return false;
++#endif
+ }
+ 
+ static bool JNI_SafeBrowsingBridge_IsHashRealTimeLookupEligibleInSession() {
+diff --git a/chrome/browser/tips/features/BUILD.gn b/chrome/browser/tips/features/BUILD.gn
+index 5d484c9..c98d98d 100644
+--- a/chrome/browser/tips/features/BUILD.gn
++++ b/chrome/browser/tips/features/BUILD.gn
+@@ -27,6 +27,7 @@ source_set("features") {
+     "//components/browsing_data/core",
+     "//components/omnibox/browser",
+     "//components/prefs",
++    "//components/safe_browsing:buildflags",
+     "//components/safe_browsing/core/common:safe_browsing_prefs",
+     "//components/segmentation_platform/public",
+   ]
+diff --git a/chrome/browser/tips/features/enhanced_safe_browsing_tip.cc b/chrome/browser/tips/features/enhanced_safe_browsing_tip.cc
+index 046c19b..890a16b 100644
+--- a/chrome/browser/tips/features/enhanced_safe_browsing_tip.cc
++++ b/chrome/browser/tips/features/enhanced_safe_browsing_tip.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/tips/core/tips_utils.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/prefs/pref_service.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+ #include "components/segmentation_platform/public/features.h"
+ 
+@@ -41,6 +42,10 @@ std::vector<SignalDefinition> EnhancedSafeBrowsingTip::GetRequiredSignals()
+ bool EnhancedSafeBrowsingTip::IsEligible(
+     const std::map<std::string, float>& signal_values,
+     const PrefService& pref_service) const {
++#if !BUILDFLAG(SAFE_BROWSING_AVAILABLE)
++  // Enhanced Safe Browsing cannot be enabled in builds without Safe Browsing.
++  return false;
++#else
+   if (!base::FeatureList::IsEnabled(
+           segmentation_platform::features::kAndroidTipsNotifications)) {
+     return false;
+@@ -67,6 +72,7 @@ bool EnhancedSafeBrowsingTip::IsEligible(
+   }
+ 
+   return true;
++#endif  // !BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ }
+ 
+ notifications::NotificationData EnhancedSafeBrowsingTip::GetNotificationData()
+diff --git a/chrome/browser/ui/android/safe_browsing/BUILD.gn b/chrome/browser/ui/android/safe_browsing/BUILD.gn
+index 277bc5a..bcca9e6 100644
+--- a/chrome/browser/ui/android/safe_browsing/BUILD.gn
++++ b/chrome/browser/ui/android/safe_browsing/BUILD.gn
+@@ -21,6 +21,7 @@ source_set("safe_browsing") {
+     "//base",
+     "//chrome/android:chrome_jni_headers",
+     "//chrome/browser/safe_browsing/android",
++    "//components/safe_browsing:buildflags",
+     "//ui/android",
+   ]
+ }
+diff --git a/chrome/browser/ui/android/safe_browsing/password_reuse_dialog_view_android.cc b/chrome/browser/ui/android/safe_browsing/password_reuse_dialog_view_android.cc
+index c4da8c4..3bcb055 100644
+--- a/chrome/browser/ui/android/safe_browsing/password_reuse_dialog_view_android.cc
++++ b/chrome/browser/ui/android/safe_browsing/password_reuse_dialog_view_android.cc
+@@ -11,6 +11,7 @@
+ #include "base/android/jni_string.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/safe_browsing/android/password_reuse_controller_android.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "ui/android/window_android.h"
+ 
+ // Must come after all headers that specialize FromJniType() / ToJniType().
+@@ -18,6 +19,10 @@
+ 
+ namespace safe_browsing {
+ 
++// Without Safe Browsing, PasswordReuseControllerAndroid is not built and never
++// creates this dialog. Calls into it are compiled out; the JNI entry points
++// must still exist for the Java bridge.
++
+ PasswordReuseDialogViewAndroid::PasswordReuseDialogViewAndroid(
+     PasswordReuseControllerAndroid* controller)
+     : controller_(controller) {}
+@@ -28,6 +33,7 @@ PasswordReuseDialogViewAndroid::~PasswordReuseDialogViewAndroid() {
+ }
+ 
+ void PasswordReuseDialogViewAndroid::Show(ui::WindowAndroid* window_android) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   JNIEnv* env = base::android::AttachCurrentThread();
+   java_object_.Reset(Java_SafeBrowsingPasswordReuseDialogBridge_create(
+       env, window_android->GetJavaObject(), reinterpret_cast<intptr_t>(this)));
+@@ -38,18 +44,25 @@ void PasswordReuseDialogViewAndroid::Show(ui::WindowAndroid* window_android) {
+       env, java_object_, controller_->GetTitle(), warning_detail_text,
+       controller_->GetPrimaryButtonText(),
+       controller_->GetSecondaryButtonText());
++#endif
+ }
+ 
+ void PasswordReuseDialogViewAndroid::CheckPasswords(JNIEnv* env) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   controller_->ShowCheckPasswords();
++#endif
+ }
+ 
+ void PasswordReuseDialogViewAndroid::Ignore(JNIEnv* env) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   controller_->IgnoreDialog();
++#endif
+ }
+ 
+ void PasswordReuseDialogViewAndroid::Close(JNIEnv* env) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   controller_->CloseDialog();
++#endif
+ }
+ 
+ }  // namespace safe_browsing
+diff --git a/chrome/browser/ui/android/safe_browsing/suspicious_site_dialog_view_android.cc b/chrome/browser/ui/android/safe_browsing/suspicious_site_dialog_view_android.cc
+index 79f951e..514a199 100644
+--- a/chrome/browser/ui/android/safe_browsing/suspicious_site_dialog_view_android.cc
++++ b/chrome/browser/ui/android/safe_browsing/suspicious_site_dialog_view_android.cc
+@@ -11,6 +11,7 @@
+ #include "base/android/jni_string.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/safe_browsing/android/suspicious_site_controller_android.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "third_party/jni_zero/jni_zero.h"
+ #include "ui/android/window_android.h"
+ 
+@@ -19,6 +20,10 @@
+ 
+ namespace safe_browsing {
+ 
++// Without Safe Browsing, SuspiciousSiteControllerAndroid is not built and never
++// creates this dialog. Calls into it are compiled out; the JNI entry points
++// must still exist for the Java bridge.
++
+ SuspiciousSiteDialogViewAndroid::SuspiciousSiteDialogViewAndroid(
+     SuspiciousSiteControllerAndroid& controller)
+     : controller_(controller) {}
+@@ -29,6 +34,7 @@ SuspiciousSiteDialogViewAndroid::~SuspiciousSiteDialogViewAndroid() {
+ }
+ 
+ void SuspiciousSiteDialogViewAndroid::Show(ui::WindowAndroid& window_android) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   JNIEnv* env = base::android::AttachCurrentThread();
+   java_object_.Reset(Java_SafeBrowsingSuspiciousSiteDialogBridge_create(
+       env, window_android.GetJavaObject(), jni_zero::MakeRaw(this)));
+@@ -37,33 +43,44 @@ void SuspiciousSiteDialogViewAndroid::Show(ui::WindowAndroid& window_android) {
+       env, java_object_, controller_->GetTitle(),
+       controller_->GetWarningDetailText(), controller_->GetPrimaryButtonText(),
+       controller_->GetSecondaryButtonText());
++#endif
+ }
+ 
+ void SuspiciousSiteDialogViewAndroid::ContinueAnyway(JNIEnv* env) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   controller_->OnContinueButtonClicked();
++#endif
+ }
+ 
+ void SuspiciousSiteDialogViewAndroid::GoBack(JNIEnv* env) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   controller_->HandleBackNavigation(
+       safe_browsing::SuspiciousSiteWarningUserInteraction::kBackToSafetyButton);
++#endif
+ }
+ 
+ void SuspiciousSiteDialogViewAndroid::OnLearnMoreClicked(JNIEnv* env) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   controller_->OnHelpCenterLinkClicked();
++#endif
+ }
+ 
+ void SuspiciousSiteDialogViewAndroid::Close(
+     JNIEnv* env,
+     ui::ModalDialogWrapper::DismissalCause dismissalCause) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   controller_->CloseDialog(dismissalCause);
++#endif
+ }
+ 
+ static void
+ JNI_SafeBrowsingSuspiciousSiteDialogBridge_CreateControllerForTesting(  // IN-TEST
+     JNIEnv* env,
+     content::WebContents* web_contents) {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   safe_browsing::SuspiciousSiteControllerAndroid::CreateForWebContents(
+       web_contents);
++#endif
+ }
+ 
+ }  // namespace safe_browsing
 diff --git a/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc b/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc
 index f7256d6..7fc3355 100644
 --- a/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc
