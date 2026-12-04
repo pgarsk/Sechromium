@@ -44,7 +44,9 @@ log "ninja chrome_public_apk"
 # Chromium's bundled ninja, called directly so that a time limit
 # (NINJA_DEADLINE, a Unix time, used by the CI build stages) interrupts ninja
 # itself; it then keeps everything built so far. Exit code 3 = time limit.
-ninja=("$SRC_DIR/third_party/ninja/ninja" -C "$OUT_DIR" -j "${NINJA_JOBS:-$(nproc)}" chrome_public_apk)
+# NINJA_KEEP_GOING: number of failed commands before ninja stops (0: never).
+ninja=("$SRC_DIR/third_party/ninja/ninja" -C "$OUT_DIR" -j "${NINJA_JOBS:-$(nproc)}"
+       -k "${NINJA_KEEP_GOING:-1}" chrome_public_apk)
 if [[ -n "${NINJA_DEADLINE:-}" ]]; then
   NINJA_TIMEOUT_SECONDS=$(( NINJA_DEADLINE - $(date +%s) ))
   if (( NINJA_TIMEOUT_SECONDS < 900 )); then

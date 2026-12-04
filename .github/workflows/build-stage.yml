@@ -110,10 +110,27 @@ jobs:
             # ninja stops at this time (measured when it starts, after gn gen).
             export NINJA_DEADLINE=$(( JOB_START + STAGE_MINUTES * 60 - SAVE_MINUTES * 60 ))
           fi
+          # Keep compiling after errors, so one stage reports all of them.
+          export NINJA_KEEP_GOING=0
           status=0
-          scripts/build.sh || status=$?
+          set -o pipefail
+          scripts/build.sh 2>&1 | tee "$RUNNER_TEMP/build.log" || status=$?
           echo "status=$status" >>"$GITHUB_OUTPUT"
           if [[ "$status" == 0 ]]; then echo "done=true" >>"$GITHUB_OUTPUT"; else echo "done=false" >>"$GITHUB_OUTPUT"; fi
+          # Compiler and GN errors, for the job summary and an artifact.
+          grep -E -A40 '^(FAILED: |ERROR at )' "$RUNNER_TEMP/build.log" >"$RUNNER_TEMP/build-errors.txt" || true
+          if [[ -s "$RUNNER_TEMP/build-errors.txt" ]]; then
+            { echo '### Build errors'; echo '```'; head -c 900000 "$RUNNER_TEMP/build-errors.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload build errors
+        if: always() && steps.build.outputs.status != '0' && steps.build.outputs.status != '3'
+        uses: actions/upload-artifact@v4
+        with:
+          name: errors-${{ inputs.state_prefix }}-${{ inputs.stage }}
+          path: ${{ runner.temp }}/build-errors.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload APK
         if: steps.build.outputs.done == 'true'
