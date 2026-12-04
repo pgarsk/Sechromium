@@ -7,7 +7,7 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 | Strikte TLS-Richtlinie | `tls/01…03` | `chrome://flags/#sechromium-strict-tls` (Standard: an) |
 | Werbe- und Trackerblocker | `adblock/01…04` | `chrome://flags/#sechromium-adblock` (Standard: an); pro Seite: Website-Einstellungen › Werbung |
 | Branding, Seiteninfo (TLS + Post-Quanten) | `android/01…02` | – |
-| JavaScript standardmäßig blockiert (NoScript) | `privacy/01` | Seiteninfo › Berechtigungen › JavaScript bzw. Website-Einstellungen |
+| Script-Blocker: JavaScript standardmäßig blockiert | `privacy/01` | Seiteninfo › Berechtigungen › JavaScript bzw. Website-Einstellungen |
 | Anti-Fingerprinting (pro Seite randomisiert) | `privacy/02…08` | `chrome://flags/#fingerprinting-*`, `#reduced-system-info`, `#spoof-webgl-info` |
 
 ## Strikte TLS-Richtlinie
@@ -71,7 +71,7 @@ Nativ über Chromiums `subresource_filter`, nicht über uBlock Origin: Android-C
 - `domain_substitution.list` erfasst keine Android-spezifischen Dateien. Dort bleiben Google-Domains im Quelltext.
 - Der Ruleset-Konverter wird aus dem Android-Out-Verzeichnis für den Host gebaut. Schlägt das fehl, baut man ihn in einem eigenen Linux-Out-Verzeichnis und übergibt ihn mit `--converter`.
 
-## JavaScript standardmäßig blockiert
+## Script-Blocker: JavaScript standardmäßig blockiert
 
 - `JAVASCRIPT` hat den Standardwert BLOCK. Die Freigabe erfolgt pro Seite: Seiteninfo › „JavaScript blockiert“ (3 Taps und ein manueller Reload) oder Website-Einstellungen › JavaScript. Interne Seiten (chrome://, NTP) sind ausgenommen.
 - Warnseiten und Fehlerseiten (`chrome-error://`) führen ihr JavaScript immer aus. Die Strict-TLS-Warnseite funktioniert deshalb auch ohne Freigabe.
