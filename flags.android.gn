@@ -6,7 +6,7 @@
 # --- Target platform ---------------------------------------------------------
 target_os = "android"  # Android build; needs a gclient checkout with target_os=["android"] (config.gni asserts checkout_android).
 target_cpu = "arm64"  # arm64 phones; chrome_public_apk is then a 64-bit-only APK (arm64-v8a, libchrome.so for arm64).
-enable_android_secondary_abi = false  # Official builds default this to true (adds a 32-bit arm toolchain); chrome_public_apk never uses it, so skip it: faster gn gen, no accidental 32-bit builds, no AFDO profile needed for the arm32 toolchain.
+enable_android_secondary_abi = true  # Defines the 32-bit toolchain. Required with android_channel = "stable": //chrome/android:validate_expectations then refers to the 32-bit bundle targets, and gn gen fails without them. ninja still builds only the arm64 chrome_public_apk.
 
 # --- Release configuration ---------------------------------------------------
 is_official_build = true  # Release build as ungoogled does (ThinLTO, no DCHECKs, R8, android_static_analysis defaults to "off").
