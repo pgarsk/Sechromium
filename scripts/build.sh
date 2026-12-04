@@ -48,15 +48,34 @@ log "ninja chrome_public_apk"
 ninja=("$SRC_DIR/third_party/ninja/ninja" -C "$OUT_DIR" -j "${NINJA_JOBS:-$(nproc)}"
        -k "${NINJA_KEEP_GOING:-1}" chrome_public_apk)
 if [[ -n "${NINJA_DEADLINE:-}" ]]; then
-  NINJA_TIMEOUT_SECONDS=$(( NINJA_DEADLINE - $(date +%s) ))
-  if (( NINJA_TIMEOUT_SECONDS < 900 )); then
+  remaining=$(( NINJA_DEADLINE - $(date +%s) ))
+  if (( remaining < 900 )); then
     log "less than 15 minutes left before the deadline; not starting ninja"
     exit 3
   fi
+  # A watchdog stops ninja at the deadline with SIGTERM (ninja then stops its
+  # running commands and removes their partial outputs), and kills it if it
+  # has not exited 5 minutes later. Whatever ninja's exit status then is, the
+  # flag file marks the run as stopped by the time limit. The watchdog's
+  # output is discarded so that it never holds the pipe of a caller's tee.
+  deadline_flag="$(mktemp)"
+  rm -f "$deadline_flag"
+  "${ninja[@]}" &
+  ninja_pid=$!
+  (
+    sleep "$remaining"
+    touch "$deadline_flag"
+    kill -TERM "$ninja_pid"
+    sleep 300
+    kill -KILL "$ninja_pid"
+  ) >/dev/null 2>&1 &
+  watchdog_pid=$!
   status=0
-  timeout --signal=INT --kill-after=300 "$NINJA_TIMEOUT_SECONDS" "${ninja[@]}" || status=$?
-  if [[ "$status" == 124 ]]; then
-    log "time limit reached; the build continues in the next stage"
+  wait "$ninja_pid" || status=$?
+  kill "$watchdog_pid" 2>/dev/null || true
+  if [[ -e "$deadline_flag" ]]; then
+    rm -f "$deadline_flag"
+    log "time limit reached (ninja exit $status); the build continues in the next stage"
     exit 3
   fi
   [[ "$status" == 0 ]] || exit "$status"
