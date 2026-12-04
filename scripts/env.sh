@@ -34,6 +34,27 @@ created_files() {
   done <"$patches_dir/series"
 }
 
+# Prints a directory with ungoogled-chromium's patches whose series leaves
+# out the entries in patches/ungoogled-skip.txt (not suitable for Android).
+ungoogled_patches_dir() {
+  local dir="$WORK_DIR/ungoogled-patches" entry skip
+  rm -rf "$dir" && mkdir -p "$dir"
+  for entry in "$UNGOOGLED_DIR/patches"/*; do
+    [[ "$(basename "$entry")" == series ]] || ln -s "$entry" "$dir/"
+  done
+  skip="$(grep -v '^[[:space:]]*\(#\|$\)' "$REPO_DIR/patches/ungoogled-skip.txt" || true)"
+  if [[ -z "$skip" ]]; then
+    cp "$UNGOOGLED_DIR/patches/series" "$dir/series"
+  else
+    while IFS= read -r entry; do
+      grep -qxF "$entry" "$UNGOOGLED_DIR/patches/series" ||
+        die "patches/ungoogled-skip.txt: $entry is not in ungoogled-chromium's series"
+    done <<<"$skip"
+    grep -vxF -f <(printf '%s\n' "$skip") "$UNGOOGLED_DIR/patches/series" >"$dir/series"
+  fi
+  printf '%s\n' "$dir"
+}
+
 # Prints the path of an Android SDK build tool (apksigner, zipalign): from
 # the Chromium checkout if present, else from $ANDROID_HOME (GitHub runners).
 find_build_tool() {

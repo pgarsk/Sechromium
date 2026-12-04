@@ -1,0 +1,9 @@
+# ungoogled-chromium patches that are not applied for Android, one series
+# entry per line, each with the reason. A build fails if an entry is no
+# longer in ungoogled-chromium's series, so the list is checked on updates.
+
+# Desktop only: adds the locales that Chromium ships only on Android to the
+# desktop builds by removing the Android branch of build/config/locales.gni.
+# On Android this leaves "cy" in extended_locales, and gn gen fails in
+# //components/omnibox/resources ("Item not found").
+extra/ungoogled-chromium/enable-extra-locales.patch

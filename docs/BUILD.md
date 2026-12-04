@@ -39,6 +39,7 @@ android_keystore_password = "…"' scripts/build.sh
 Erneut bauen: `fetch-source.sh` setzt den Checkout auf das saubere Tag zurück und entfernt die von Patches angelegten Dateien. `out/` bleibt für inkrementelle Builds erhalten.
 
 Abweichungen von ungoogled-chromium:
+- **Einzelne Patches werden übersprungen.** Welche das sind und warum, steht in `patches/ungoogled-skip.txt`. Betroffen sind reine Desktop-Patches, die den Android-Build brechen.
 - **Kein Binary-Pruning.** Der Android-Build braucht die vorgebauten SDK-, NDK- und Build-Tools, die das Pruning löschen würde.
 - **Voller gclient-Checkout statt Tarball.** Das Tarball enthält die Android-Abhängigkeiten nicht.
 

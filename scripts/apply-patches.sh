@@ -11,7 +11,8 @@ source "$(dirname "$0")/env.sh"
   die "$SRC_DIR is already patched; run scripts/fetch-source.sh to reset it"
 
 log "ungoogled-chromium patches"
-python3 "$UNGOOGLED_DIR/utils/patches.py" apply "$SRC_DIR" "$UNGOOGLED_DIR/patches"
+ungoogled_patches="$(ungoogled_patches_dir)"
+python3 "$UNGOOGLED_DIR/utils/patches.py" apply "$SRC_DIR" "$ungoogled_patches"
 
 log "Sechromium patches"
 python3 "$UNGOOGLED_DIR/utils/patches.py" apply "$SRC_DIR" "$REPO_DIR/patches"

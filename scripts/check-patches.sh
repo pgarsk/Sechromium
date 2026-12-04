@@ -27,12 +27,14 @@ expected="$(curl -fsSL --retry 3 "$base_url/$name.hashes" | awk '$1 == "sha256" 
 [[ -n "$expected" ]] || die "no sha256 in $name.hashes"
 echo "$expected  $tarball" | sha256sum -c --quiet || die "checksum mismatch for $name"
 
+ungoogled_patches="$(ungoogled_patches_dir)"
+
 # Files the patches modify or delete. Files that an earlier patch creates
 # (and a later one modifies) are not in the tarball.
 list="$CHECK_DIR/files.txt"
-{ created_files "$UNGOOGLED_DIR/patches"; created_files "$REPO_DIR/patches"; } |
+{ created_files "$ungoogled_patches"; created_files "$REPO_DIR/patches"; } |
   sort -u >"$CHECK_DIR/created.txt"
-for dir in "$UNGOOGLED_DIR/patches" "$REPO_DIR/patches"; do
+for dir in "$ungoogled_patches" "$REPO_DIR/patches"; do
   grep -v '^#' "$dir/series" | sed '/^[[:space:]]*$/d' | while IFS= read -r p; do
     sed -n 's#^--- a/\([^[:space:]]*\).*#\1#p' "$dir/$p"
   done
@@ -58,7 +60,7 @@ sed "s#^chromium-$CHROMIUM_VERSION/##" "$list" | while IFS= read -r f; do
 done
 
 log "ungoogled-chromium patches"
-python3 "$UNGOOGLED_DIR/utils/patches.py" apply "$tree" "$UNGOOGLED_DIR/patches"
+python3 "$UNGOOGLED_DIR/utils/patches.py" apply "$tree" "$ungoogled_patches"
 log "Sechromium patches"
 python3 "$UNGOOGLED_DIR/utils/patches.py" apply "$tree" "$REPO_DIR/patches"
 log "all patches apply"
