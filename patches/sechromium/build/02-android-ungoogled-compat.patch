@@ -1,0 +1,280 @@
+Sechromium build fix: Android code paths that ungoogled-chromium's changes break.
+
+ungoogled-chromium builds with safe_browsing_mode=0 and patches the desktop
+code for it; upstream never builds Android that way. These Android-only code
+paths still use Safe Browsing, deep scanning and RLZ symbols that are not
+available, or an API whose signature an ungoogled patch changed:
+
+- template_url_service_android.cc: pass the engine's suggestions URL to the
+  ResetTemplateURL() overload added by add-suggestions-url-field.patch.
+- Enterprise content analysis: skip the chrome://safe-browsing debug logging
+  and return no binary upload service without Safe Browsing; report the
+  (unregistered) proceed-anyway pref as false.
+- Downloads: no obfuscation check without Safe Browsing, include
+  extension_util.h only with extensions, add the missing file_path.h include.
+- Notifications: the suspicious-notification "show original" metrics need
+  Safe Browsing.
+- RLZ: pings are disabled and report failure without a network request.
+diff --git a/chrome/browser/android/rlz/rlz_ping_handler.cc b/chrome/browser/android/rlz/rlz_ping_handler.cc
+index d00cead..f71c4ff 100644
+--- a/chrome/browser/android/rlz/rlz_ping_handler.cc
++++ b/chrome/browser/android/rlz/rlz_ping_handler.cc
+@@ -15,28 +15,16 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/storage_partition.h"
+-#include "net/base/load_flags.h"
+-#include "net/base/url_util.h"
+ #include "net/http/http_response_headers.h"
+ #include "net/http/http_response_info.h"
+-#include "net/traffic_annotation/network_traffic_annotation.h"
+-#include "rlz/lib/lib_values.h"
+ #include "rlz/lib/net_response_check.h"
+-#include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+ #include "services/network/public/cpp/simple_url_loader.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
+-#include "url/gurl.h"
+ 
+ // Must come after all headers that specialize FromJniType() / ToJniType().
+ #include "chrome/android/chrome_jni_headers/RlzPingHandler_jni.h"
+ 
+-constexpr int kMaxRetries = 10;
+-
+-namespace {
+-const char kProtocolCgiVariable[] = "rep";
+-}
+-
+ namespace chrome {
+ namespace android {
+ 
+@@ -62,65 +50,9 @@ void RlzPingHandler::Ping(const std::string& brand,
+     return;
+   }
+ 
+-  callback_ = std::move(callback);
+-
+-  // TODO(crbug.com/574664421): CHECK-exclusion: Convert to a CHECK once we are
+-  // confident it won't be triggered.
+-  DCHECK_EQ(brand.length(), 4u);
+-  DCHECK_EQ(language.length(), 2u);
+-  DCHECK_EQ(id.length(), 50u);
+-
+-  GURL request_url(base::StringPrintf(
+-      "https://%s%s?", rlz_lib::kFinancialServer, rlz_lib::kFinancialPingPath));
+-  request_url = net::AppendQueryParameter(
+-      request_url, rlz_lib::kProductSignatureCgiVariable, "chrome");
+-  request_url =
+-      net::AppendQueryParameter(request_url, kProtocolCgiVariable, "1");
+-  request_url = net::AppendQueryParameter(
+-      request_url, rlz_lib::kProductBrandCgiVariable, brand);
+-  request_url = net::AppendQueryParameter(
+-      request_url, rlz_lib::kProductLanguageCgiVariable, language);
+-  request_url = net::AppendQueryParameter(request_url,
+-                                          rlz_lib::kEventsCgiVariable, events);
+-  request_url = net::AppendQueryParameter(request_url,
+-                                          rlz_lib::kMachineIdCgiVariable, id);
+-
+-  net::NetworkTrafficAnnotationTag traffic_annotation =
+-      net::DefineNetworkTrafficAnnotation("rlz", R"(
+-          semantics {
+-            sender: "RLZ Ping Handler"
+-            description:
+-            "Sends rlz pings for revenue related tracking to the designated web"
+-            "end point."
+-            trigger:
+-            "Critical signals like first install, a promotion dialog being"
+-            "shown, a user selection for a promotion may trigger a ping"
+-            data: "TODO(crbug.com/40190832): Add this field."
+-            destination: WEBSITE
+-          }
+-          policy {
+-            cookies_allowed: NO
+-            setting: "Not user controlled. But it uses a trusted web end point"
+-                     "that doesn't use user data"
+-            policy_exception_justification:
+-              "Not implemented, considered not useful as no content is being "
+-              "uploaded."
+-          })");
+-
+-  auto resource_request = std::make_unique<network::ResourceRequest>();
+-  resource_request->url = request_url;
+-  resource_request->load_flags = net::LOAD_DISABLE_CACHE;
+-  resource_request->credentials_mode = network::mojom::CredentialsMode::kOmit;
+-
+-  simple_url_loader_ = network::SimpleURLLoader::Create(
+-      std::move(resource_request), traffic_annotation);
+-  simple_url_loader_->SetRetryOptions(
+-      kMaxRetries, network::SimpleURLLoader::RETRY_ON_5XX |
+-                       network::SimpleURLLoader::RETRY_ON_NETWORK_CHANGE);
+-  simple_url_loader_->DownloadToStringOfUnboundedSizeUntilCrashAndDie(
+-      url_loader_factory_.get(),
+-      base::BindOnce(&RlzPingHandler::OnSimpleLoaderComplete,
+-                     base::Unretained(this)));
++  // RLZ pings are disabled; report failure without any network request.
++  std::move(callback).Run(false);
++  delete this;
+ }
+ 
+ void RlzPingHandler::OnSimpleLoaderComplete(
+diff --git a/chrome/browser/download/chrome_download_manager_delegate.cc b/chrome/browser/download/chrome_download_manager_delegate.cc
+index f3de2f1..b0771a6 100644
+--- a/chrome/browser/download/chrome_download_manager_delegate.cc
++++ b/chrome/browser/download/chrome_download_manager_delegate.cc
+@@ -1237,7 +1237,8 @@ bool ChromeDownloadManagerDelegate::ShouldOpenDownload(
+ 
+ bool ChromeDownloadManagerDelegate::ShouldObfuscateDownload(
+     download::DownloadItem* item) {
+-#if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
++#if (BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)) && \
++    BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   if (!base::FeatureList::IsEnabled(
+           enterprise_obfuscation::kEnterpriseFileObfuscation)) {
+     return false;
+diff --git a/chrome/browser/download/download_target_determiner.cc b/chrome/browser/download/download_target_determiner.cc
+index f1dd404..3f6a90d 100644
+--- a/chrome/browser/download/download_target_determiner.cc
++++ b/chrome/browser/download/download_target_determiner.cc
+@@ -46,7 +46,6 @@
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/download_item_utils.h"
+ #include "content/public/common/buildflags.h"
+-#include "extensions/browser/extension_util.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "extensions/common/constants.h"
+ #include "net/base/filename_util.h"
+@@ -58,6 +57,7 @@
+ #include "url/origin.h"
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "extensions/browser/extension_util.h"
+ #include "extensions/browser/webstore_installer.h"
+ #include "extensions/common/feature_switch.h"
+ #endif
+diff --git a/chrome/browser/download/download_ui_safe_browsing_util.cc b/chrome/browser/download/download_ui_safe_browsing_util.cc
+index f2fd107..6a2d5c2 100644
+--- a/chrome/browser/download/download_ui_safe_browsing_util.cc
++++ b/chrome/browser/download/download_ui_safe_browsing_util.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/download/download_ui_safe_browsing_util.h"
+ 
++#include "base/files/file_path.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/stringprintf.h"
+ #include "chrome/browser/profiles/profile.h"
+diff --git a/chrome/browser/enterprise/connectors/analysis/content_analysis_delegate.cc b/chrome/browser/enterprise/connectors/analysis/content_analysis_delegate.cc
+index b7acba8..535d1d2 100644
+--- a/chrome/browser/enterprise/connectors/analysis/content_analysis_delegate.cc
++++ b/chrome/browser/enterprise/connectors/analysis/content_analysis_delegate.cc
+@@ -1022,7 +1022,11 @@ void ContentAnalysisDelegate::FillAllResultsWith(bool status) {
+ }
+ 
+ BinaryUploadService* ContentAnalysisDelegate::GetBinaryUploadService() {
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   return GetBinaryUploadServiceForConnector(profile_, data_.settings);
++#else
++  return nullptr;
++#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ }
+ 
+ safe_browsing::SafeBrowsingNavigationObserverManager*
+diff --git a/chrome/browser/interstitials/enterprise_util.cc b/chrome/browser/interstitials/enterprise_util.cc
+index 4e70fd0..64e6db6 100644
+--- a/chrome/browser/interstitials/enterprise_util.cc
++++ b/chrome/browser/interstitials/enterprise_util.cc
+@@ -121,8 +121,6 @@ void MaybeTriggerSecurityInterstitialShownEvent(
+ #endif  // BUILDFLAG(ENABLE_EXTENSIONS) && BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ 
+ #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+-  content::BrowserContext* browser_context = web_contents->GetBrowserContext();
+-  PrefService* prefs = Profile::FromBrowserContext(browser_context)->GetPrefs();
+   enterprise_connectors::ReportingEventRouter* reporting_event_router =
+       GetReportingEventRouter(web_contents);
+ 
+@@ -138,7 +136,8 @@ void MaybeTriggerSecurityInterstitialShownEvent(
+ 
+   reporting_event_router->OnSecurityInterstitialShown(
+       page_url, reason, net_error_code,
+-      prefs->GetBoolean(prefs::kSafeBrowsingProceedAnywayDisabled),
++      // Safe Browsing prefs are not registered in this build.
++      /*proceed_anyway_disabled=*/false,
+       referrer_chain, tab_title);
+ 
+ #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+diff --git a/chrome/browser/notifications/persistent_notification_handler.cc b/chrome/browser/notifications/persistent_notification_handler.cc
+index 0a3baa5..52d7073 100644
+--- a/chrome/browser/notifications/persistent_notification_handler.cc
++++ b/chrome/browser/notifications/persistent_notification_handler.cc
+@@ -406,7 +406,7 @@ void PersistentNotificationHandler::OnShowOriginalNotification(
+     const GURL& url,
+     const std::string& notification_id,
+     Profile* profile) {
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) && BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   safe_browsing::NotificationContentDetectionUkmUtil::
+       RecordSuspiciousNotificationInteractionUkm(
+           static_cast<int>(
+@@ -425,7 +425,7 @@ void PersistentNotificationHandler::OnShowOriginalNotification(
+               safe_browsing::kSuspiciousNotificationShowOriginalKey, true)));
+     }
+   }
+-#endif
++#endif  // BUILDFLAG(IS_ANDROID) && BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ }
+ 
+ void PersistentNotificationHandler::OnMaybeReport(
+diff --git a/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc b/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc
+index f7256d6..7fc3355 100644
+--- a/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc
++++ b/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc
+@@ -24,6 +24,7 @@
+ #include "url/gurl.h"
+ 
+ #if !BUILDFLAG(IS_IOS)
++#include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/content/browser/web_ui/web_ui_content_info_singleton.h"
+ #endif
+ 
+@@ -385,6 +386,7 @@ void CloudBinaryUploadServiceBase::LogResponseDebugInfo(
+     int http_status,
+     const std::string& response_data) {
+ #if !BUILDFLAG(IS_IOS)
++#if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
+   safe_browsing::WebUIContentInfoSingleton::GetInstance()
+       ->AddToDeepScanRequests(request->per_profile_request(),
+                               request->access_token(), upload_info,
+@@ -410,7 +412,8 @@ void CloudBinaryUploadServiceBase::LogResponseDebugInfo(
+   safe_browsing::WebUIContentInfoSingleton::GetInstance()
+       ->AddToDeepScanResponses(active_requests_[request_id].token, status,
+                                response);
+-#endif
++#endif  // BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
++#endif  // !BUILDFLAG(IS_IOS)
+ }
+ 
+ void CloudBinaryUploadServiceBase::IsAuthorized(const GURL& url,
+diff --git a/components/search_engines/android/template_url_service_android.cc b/components/search_engines/android/template_url_service_android.cc
+index 8628ba9..49e3483 100644
+--- a/components/search_engines/android/template_url_service_android.cc
++++ b/components/search_engines/android/template_url_service_android.cc
+@@ -456,7 +456,8 @@ bool TemplateUrlServiceAndroid::SetPlayAPISearchEngine(
+     if (regulatory_api_turl->safe_for_autoreplace()) {
+       template_url_service_->ResetTemplateURL(
+           regulatory_api_turl, regulatory_api_turl->short_name(),
+-          regulatory_api_turl->keyword(), regulatory_api_turl->url());
++          regulatory_api_turl->keyword(), regulatory_api_turl->url(),
++          regulatory_api_turl->suggestions_url());
+     }
+   }
+ 
+@@ -511,7 +512,8 @@ bool TemplateUrlServiceAndroid::EditSearchEngine(
+   }
+ 
+   template_url_service_->ResetTemplateURL(template_url, short_name, new_keyword,
+-                                          search_url);
++                                          search_url,
++                                          template_url->suggestions_url());
+   return true;
+ }
+ 
