@@ -30,6 +30,8 @@ available, or an API whose signature an ungoogled patch changed:
   UnifiedConsentService). Handle the missing service in the recent tabs page,
   the bookmarks sign-in promo, the tab group dialog and tab groups pane, and
   the "Make searches and browsing better" setting.
+- Settings: hide "Allow Chrome sign-in"; enabling it would open sign-in
+  screens that need the missing SyncService.
 diff --git a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinator.java b/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinator.java
 index c7a4e36..2dcdac8 100644
 --- a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinator.java
@@ -175,6 +177,20 @@ index 6ac5001..bb8bb05 100644
          if (mSigninPromoCoordinator != null) {
              mSigninPromoCoordinator.destroy();
          }
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/sync/settings/GoogleServicesSettings.java b/chrome/android/java/src/org/chromium/chrome/browser/sync/settings/GoogleServicesSettings.java
+index 1a08bb9..93c4567 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/sync/settings/GoogleServicesSettings.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/sync/settings/GoogleServicesSettings.java
+@@ -297,7 +297,8 @@ public class GoogleServicesSettings extends ChromeBaseSettingsFragment
+     }
+ 
+     private static boolean shouldShowAllowSignIn(Profile profile) {
+-        return !profile.isChild();
++        // Sign-in stays disabled in Sechromium; SyncService is not built.
++        return false;
+     }
+ 
+     private static boolean shouldShowContextualSearch() {
 diff --git a/chrome/browser/android/rlz/rlz_ping_handler.cc b/chrome/browser/android/rlz/rlz_ping_handler.cc
 index d00cead..f71c4ff 100644
 --- a/chrome/browser/android/rlz/rlz_ping_handler.cc

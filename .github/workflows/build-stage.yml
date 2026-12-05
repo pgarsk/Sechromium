@@ -97,11 +97,13 @@ jobs:
           OFFICIAL: ${{ inputs.official }}
         run: |
           if [[ "$OFFICIAL" != true ]]; then
-            # No LTO and no debug info (fits a standard runner). DCHECKs are
-            # on by default in non-official builds and would crash on
-            # devices, so they are turned off explicitly.
+            # No LTO and no debug info (fits a standard runner). DCHECKs and
+            # Java asserts are on by default in non-official builds and would
+            # crash on devices, so they are turned off explicitly, as in
+            # official builds.
             export EXTRA_GN_ARGS='is_official_build = false
           dcheck_always_on = false
+          enable_java_asserts = false
           symbol_level = 0
           blink_symbol_level = 0
           v8_symbol_level = 0'
