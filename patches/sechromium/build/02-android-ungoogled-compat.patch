@@ -21,6 +21,11 @@ available, or an API whose signature an ungoogled patch changed:
   and ignores changes; the dialog callbacks, the Enhanced Safe Browsing tip,
   the real-time allowlist component, enterprise file uploads and password
   reuse lookups do nothing; the settings links on interstitials open nothing.
+- Sign-in: ungoogled-chromium no longer registers the sign-in prefs and no
+  longer loads credentials, but the Android first run, toolbar and settings
+  read these prefs and the Android token service requires credential loading
+  to have started. Register the prefs the Android UI reads (sign-in stays
+  disallowed) and start credential loading, which only reads local state.
 diff --git a/chrome/browser/android/rlz/rlz_ping_handler.cc b/chrome/browser/android/rlz/rlz_ping_handler.cc
 index d00cead..f71c4ff 100644
 --- a/chrome/browser/android/rlz/rlz_ping_handler.cc
@@ -873,3 +878,39 @@ index 8628ba9..49e3483 100644
    return true;
  }
  
+diff --git a/components/signin/internal/identity_manager/primary_account_manager.cc b/components/signin/internal/identity_manager/primary_account_manager.cc
+index 6ece286..2df7d37 100644
+--- a/components/signin/internal/identity_manager/primary_account_manager.cc
++++ b/components/signin/internal/identity_manager/primary_account_manager.cc
+@@ -216,12 +216,31 @@ PrimaryAccountManager::PrimaryAccountManager(
+   // PrimaryAccountManager is initialized once the primary account and consent
+   // level are loaded.
+   CHECK(primary_account_.has_value());
++
++#if BUILDFLAG(IS_ANDROID)
++  // The Android token service delegate requires that credential loading has
++  // started before SigninManager seeds the device accounts. Loading only reads
++  // local state; it does not sign in or contact Google.
++  token_service_observation_.Observe(token_service_);
++  token_service_->LoadCredentials(
++      GetPrimaryAccountId(signin::ConsentLevel::kSignin));
++#endif  // BUILDFLAG(IS_ANDROID)
+ }
+ 
+ PrimaryAccountManager::~PrimaryAccountManager() = default;
+ 
+ // static
+ void PrimaryAccountManager::RegisterProfilePrefs(PrefRegistrySimple* registry) {
++#if BUILDFLAG(IS_ANDROID)
++  // Read by the Android sign-in UI through the generated Pref class.
++  // signin_pref_names.cc is not built, so the names are spelled out here.
++  // Sign-in stays disallowed by default.
++  registry->RegisterBooleanPref("signin.allowed", false);
++  registry->RegisterStringPref("google.services.last_username", std::string());
++  registry->RegisterIntegerPref("signin.history_sync.successive_decline_count",
++                                0);
++  registry->RegisterInt64Pref("signin.history_sync.last_declined_timestamp", 0);
++#endif  // BUILDFLAG(IS_ANDROID)
+ }
+ 
+ // static
