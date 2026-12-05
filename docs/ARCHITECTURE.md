@@ -64,10 +64,19 @@ Nativ über Chromiums `subresource_filter`, nicht über uBlock Origin: Android-C
 - In der Seiteninfo stehen unter „Verbindung“ TLS-Version, Cipher, Gruppe und „Post-Quanten-Schlüsselaustausch: ja (X25519MLKEM768)/nein“. Das gilt auch für sichere Seiten, bei denen Android sonst keine Details zeigt.
 - Post-Quanten ist in Chromium 158 Standard (`kDefaultSSLSupportedGroups`, X25519MLKEM768 zuerst, auch für QUIC). Verwirft eine Middlebox den größeren ClientHello, gibt es keinen automatischen Retry ohne PQ.
 
+## Android-Anpassungen an ungoogled-chromium
+
+ungoogled-chromium passt seine Patches nur für Desktop an. `patches/sechromium/build/` enthält die Korrekturen für Android:
+
+- `01-android-safe-browsing-gn.patch`: GN-Fehler mit `safe_browsing_mode=0`.
+- `02-android-ungoogled-compat.patch`: Compile-, Link- und Laufzeitfehler in Android-Code, der Safe Browsing, Anmeldung, Sync oder RLZ voraussetzt. Diese Pfade verhalten sich wie „Dienst aus“; kein Google-Dienst wird wieder aktiviert. Sichtbar für Nutzer:
+  - Safe Browsing steht in den Einstellungen fest auf „Kein Schutz“.
+  - Die Anmeldung bleibt deaktiviert; der Schalter „Anmeldung in Chrome zulassen“ ist ausgeblendet.
+  - Funktionen, die Sync voraussetzen, zeigen keinen Sync-Status.
+
 ## Build-Risiken
 
-- `safe_browsing_mode=0` wurde upstream nie für Android gebaut, ungoogled setzt es aber voraus. Das ist das wahrscheinlichste Compile-Problem.
-- Die ungoogled-Patches sind auf Android ungetestet.
+- Die ungoogled-Patches sind auf Android weiterhin nur teilweise getestet. Weitere Pfade, die einen von ungoogled entfernten Dienst voraussetzen, können zur Laufzeit abstürzen.
 - `domain_substitution.list` erfasst keine Android-spezifischen Dateien. Dort bleiben Google-Domains im Quelltext.
 - Der Ruleset-Konverter wird aus dem Android-Out-Verzeichnis für den Host gebaut. Schlägt das fehl, baut man ihn in einem eigenen Linux-Out-Verzeichnis und übergibt ihn mit `--converter`.
 
