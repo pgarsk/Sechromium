@@ -1357,10 +1357,10 @@ index 0000000..cc7c1d4
 +}
 diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
 new file mode 100644
-index 0000000..d50aeac
+index 0000000..56cad18
 --- /dev/null
 +++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,501 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1369,7 +1369,9 @@ index 0000000..d50aeac
 +
 +import android.content.Context;
 +import android.graphics.Typeface;
++import android.text.TextUtils;
 +import android.util.TypedValue;
++import android.view.Gravity;
 +import android.view.View;
 +import android.view.ViewGroup;
 +import android.widget.AdapterView;
@@ -1485,11 +1487,16 @@ index 0000000..d50aeac
 +    }
 +
 +    private TextView addText(CharSequence text, float sizeSp, boolean bold) {
++        return addText(mContainer, text, sizeSp, bold);
++    }
++
++    private TextView addText(
++            LinearLayout parent, CharSequence text, float sizeSp, boolean bold) {
 +        TextView view = new TextView(mContext);
 +        view.setText(text);
 +        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
 +        if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
-+        mContainer.addView(view);
++        parent.addView(view);
 +        return view;
 +    }
 +
@@ -1593,7 +1600,33 @@ index 0000000..d50aeac
 +        dividerParams.setMargins(0, dp(8), 0, dp(8));
 +        mContainer.addView(divider, dividerParams);
 +
-+        addText(domain, 16, true);
++        // One line per site: the site and its status on the left, its trust level on the right.
++        LinearLayout line = new LinearLayout(mContext);
++        line.setOrientation(LinearLayout.HORIZONTAL);
++        line.setGravity(Gravity.CENTER_VERTICAL);
++        mContainer.addView(
++                line,
++                new LinearLayout.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
++
++        LinearLayout info = new LinearLayout(mContext);
++        info.setOrientation(LinearLayout.VERTICAL);
++        line.addView(
++                info,
++                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
++
++        LinearLayout actions = new LinearLayout(mContext);
++        actions.setOrientation(LinearLayout.VERTICAL);
++        actions.setGravity(Gravity.END);
++        LinearLayout.LayoutParams actionsParams =
++                new LinearLayout.LayoutParams(
++                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
++        actionsParams.setMarginStart(dp(8));
++        line.addView(actions, actionsParams);
++
++        TextView domainView = addText(info, domain, 16, true);
++        domainView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
++        domainView.setSingleLine(true);
 +
 +        StringBuilder status = new StringBuilder();
 +        status.append(
@@ -1614,7 +1647,7 @@ index 0000000..d50aeac
 +                            mContext.getString(
 +                                    R.string.script_blocker_status_context, topDomain));
 +        }
-+        addText(status, 13, false);
++        addText(info, status, 13, false);
 +
 +        Spinner spinner = new Spinner(mContext);
 +        ArrayAdapter<String> adapter =
@@ -1654,7 +1687,7 @@ index 0000000..d50aeac
 +                    @Override
 +                    public void onNothingSelected(AdapterView<?> parent) {}
 +                });
-+        mContainer.addView(spinner);
++        actions.addView(spinner);
 +
 +        if (level == ScriptBlockerBridge.LEVEL_CUSTOM) {
 +            Button edit = new Button(mContext);
@@ -1671,7 +1704,7 @@ index 0000000..d50aeac
 +                                    topDomain,
 +                                    row.optBoolean("isTop"),
 +                                    contextKey));
-+            mContainer.addView(edit);
++            actions.addView(edit);
 +        }
 +    }
 +
