@@ -2103,10 +2103,10 @@ index 0000000..286b46f
 +}
 diff --git a/chrome/browser/sechromium/android/script_blocker_bridge.cc b/chrome/browser/sechromium/android/script_blocker_bridge.cc
 new file mode 100644
-index 0000000..cd7bfd1
+index 0000000..04d47e8
 --- /dev/null
 +++ b/chrome/browser/sechromium/android/script_blocker_bridge.cc
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,373 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2116,6 +2116,7 @@ index 0000000..cd7bfd1
 +#include <utility>
 +#include <vector>
 +
++#include "base/android/jni_string.h"
 +#include "base/functional/bind.h"
 +#include "base/json/json_writer.h"
 +#include "base/values.h"
@@ -2181,15 +2182,15 @@ index 0000000..cd7bfd1
 +  state.top_url = ScriptBlockerService::TopUrlForFrame(main_frame);
 +  if (state.top_url.SchemeIsHTTPOrHTTPS()) {
 +    // The top-level document itself: script is the capability that matters.
-+    bool script = HasCapability(
-+        service.GetCapabilities(state.top_url, state.top_url),
-+        Capability::kScript);
++    bool script =
++        HasCapability(service.GetCapabilities(state.top_url, state.top_url),
++                      Capability::kScript);
 +    CapabilitySet bit = CapabilityBit(Capability::kScript);
 +    AddOrigin(state, index, state.top_url, script ? 0 : bit, script ? bit : 0,
 +              /*is_top=*/true);
 +  }
-+  if (ScriptBlockerPageData* data = ScriptBlockerPageData::GetForPage(
-+          web_contents->GetPrimaryPage())) {
++  if (ScriptBlockerPageData* data =
++          ScriptBlockerPageData::GetForPage(web_contents->GetPrimaryPage())) {
 +    for (const auto& [key, origin] : data->origins()) {
 +      AddOrigin(state, index, origin.url, origin.blocked, origin.allowed,
 +                /*is_top=*/false);
@@ -2202,8 +2203,7 @@ index 0000000..cd7bfd1
 +  int count = 0;
 +  for (const SiteRow& row : state.rows) {
 +    // A site that was allowed since the page loaded is not counted.
-+    if (row.blocked &
-+        ~service.GetCapabilities(row.url, state.top_url)) {
++    if (row.blocked & ~service.GetCapabilities(row.url, state.top_url)) {
 +      ++count;
 +    }
 +  }
@@ -2293,8 +2293,7 @@ index 0000000..cd7bfd1
 +            .Set("domain", row.domain)
 +            .Set("url", row.url.spec())
 +            .Set("key", key)
-+            .Set("secureKey",
-+                 key.starts_with(script_blocker::kSecureKeyPrefix))
++            .Set("secureKey", key.starts_with(script_blocker::kSecureKeyPrefix))
 +            .Set("canBeSecure", script_blocker::IsSecureScheme(row.url))
 +            .Set("level", static_cast<int>(evaluation.level))
 +            .Set("temporary", evaluation.temporary)
@@ -2335,13 +2334,12 @@ index 0000000..cd7bfd1
 +
 +static jboolean JNI_ScriptBlockerBridge_SetRule(JNIEnv* env,
 +                                                Profile* profile,
-+                                                std::string& key,
++                                                const std::string& key,
 +                                                jint level,
 +                                                jint capabilities,
 +                                                jboolean temporary) {
 +  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
-+  std::optional<std::string> normalized =
-+      script_blocker::NormalizeSiteKey(key);
++  std::optional<std::string> normalized = script_blocker::NormalizeSiteKey(key);
 +  if (!service || !normalized || level < 0 ||
 +      level > static_cast<int>(TrustLevel::kCustom)) {
 +    return false;
@@ -2351,15 +2349,15 @@ index 0000000..cd7bfd1
 +  return true;
 +}
 +
-+static void JNI_ScriptBlockerBridge_SetContextualRule(JNIEnv* env,
-+                                                      Profile* profile,
-+                                                      std::string& key,
-+                                                      std::string& context_key,
-+                                                      jint capabilities,
-+                                                      jboolean temporary) {
++static void JNI_ScriptBlockerBridge_SetContextualRule(
++    JNIEnv* env,
++    Profile* profile,
++    const std::string& key,
++    const std::string& context_key,
++    jint capabilities,
++    jboolean temporary) {
 +  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
-+  std::optional<std::string> normalized =
-+      script_blocker::NormalizeSiteKey(key);
++  std::optional<std::string> normalized = script_blocker::NormalizeSiteKey(key);
 +  std::optional<std::string> normalized_context =
 +      script_blocker::NormalizeSiteKey(context_key);
 +  if (!service || !normalized || !normalized_context) {
@@ -2381,7 +2379,7 @@ index 0000000..cd7bfd1
 +}
 +
 +static std::string JNI_ScriptBlockerBridge_GetSettings(JNIEnv* env,
-+                                                      Profile* profile) {
++                                                       Profile* profile) {
 +  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
 +  if (!service) {
 +    return "{}";
@@ -2454,10 +2452,11 @@ index 0000000..cd7bfd1
 +  }
 +}
 +
-+static std::string JNI_ScriptBlockerBridge_ImportSettings(JNIEnv* env,
-+                                                         Profile* profile,
-+                                                         std::string& text,
-+                                                         jboolean replace) {
++static std::string JNI_ScriptBlockerBridge_ImportSettings(
++    JNIEnv* env,
++    Profile* profile,
++    const std::string& text,
++    jboolean replace) {
 +  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
 +  if (!service) {
 +    return "{\"success\":false}";
@@ -2475,7 +2474,7 @@ index 0000000..cd7bfd1
 +}
 +
 +static std::string JNI_ScriptBlockerBridge_ExportSettings(JNIEnv* env,
-+                                                         Profile* profile) {
++                                                          Profile* profile) {
 +  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
 +  return service ? service->Export() : std::string();
 +}
