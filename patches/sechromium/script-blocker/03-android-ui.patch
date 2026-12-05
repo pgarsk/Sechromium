@@ -1,0 +1,2483 @@
+# Sechromium Script Blocker: Android user interface.
+# Toolbar button with a blocked-request badge, a bottom sheet listing the
+# sites of the current page with their trust levels, and a settings page
+# (presets, per-site rules, import and export).
+
+diff --git a/chrome/android/BUILD.gn b/chrome/android/BUILD.gn
+index e3e9d03..3f73164 100644
+--- a/chrome/android/BUILD.gn
++++ b/chrome/android/BUILD.gn
+@@ -196,6 +196,7 @@ if (_is_default_toolchain) {
+       "//chrome/browser/password_manager/android:java_resources",
+       "//chrome/browser/quick_delete:java_resources",
+       "//chrome/browser/safety_promo:java_resources",
++      "//chrome/browser/sechromium/android:java_resources",
+       "//chrome/browser/settings:java_resources",
+       "//chrome/browser/signin/services/android:java_resources",
+       "//chrome/browser/single_tab/android:java_resources",
+@@ -513,6 +514,7 @@ if (_is_default_toolchain) {
+       "//chrome/browser/safety_hub/android:java",
+       "//chrome/browser/safety_promo:java",
+       "//chrome/browser/search_engines/android:java",
++      "//chrome/browser/sechromium/android:java",
+       "//chrome/browser/segmentation_platform:client_util_java",
+       "//chrome/browser/segmentation_platform:factory_java",
+       "//chrome/browser/selection/android:java",
+diff --git a/chrome/android/java/res/xml/main_preferences.xml b/chrome/android/java/res/xml/main_preferences.xml
+index 17f7871..33680f0 100644
+--- a/chrome/android/java/res/xml/main_preferences.xml
++++ b/chrome/android/java/res/xml/main_preferences.xml
+@@ -45,6 +45,11 @@ found in the LICENSE file.
+         android:key="privacy"
+         android:order="8"
+         android:title="@string/prefs_privacy_security"/>
++    <org.chromium.components.browser_ui.settings.ChromeBasePreference
++        android:fragment="org.chromium.chrome.browser.sechromium.script_blocker.ScriptBlockerSettings"
++        android:key="script_blocker"
++        android:order="8"
++        android:title="@string/script_blocker_title"/>
+     <org.chromium.components.browser_ui.settings.ChromeBasePreference
+         android:fragment="org.chromium.chrome.browser.safety_hub.SafetyHubFragment"
+         android:key="safety_hub"
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/ui/AdaptiveToolbarUiCoordinator.java b/chrome/android/java/src/org/chromium/chrome/browser/ui/AdaptiveToolbarUiCoordinator.java
+index 7ad1614..88f0d03 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/ui/AdaptiveToolbarUiCoordinator.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/ui/AdaptiveToolbarUiCoordinator.java
+@@ -43,6 +43,7 @@ import org.chromium.chrome.browser.price_tracking.PriceTrackingButtonController;
+ import org.chromium.chrome.browser.profiles.Profile;
+ import org.chromium.chrome.browser.readaloud.ReadAloudController;
+ import org.chromium.chrome.browser.readaloud.ReadAloudToolbarButtonController;
++import org.chromium.chrome.browser.sechromium.script_blocker.ScriptBlockerButtonController;
+ import org.chromium.chrome.browser.segmentation_platform.ContextualPageActionController;
+ import org.chromium.chrome.browser.share.ShareButtonController;
+ import org.chromium.chrome.browser.share.ShareDelegate;
+@@ -260,6 +261,17 @@ public class AdaptiveToolbarUiCoordinator {
+                             onSigninTapped);
+             mButtonDataProviders = List.of(identityDiscController, adaptiveToolbarButtonController);
+         }
++
++        // Sechromium: the Script Blocker button takes the optional toolbar slot on web pages.
++        List<ButtonDataProvider> providers = new ArrayList<>();
++        providers.add(
++                new ScriptBlockerButtonController(
++                        mContext,
++                        mActivityTabProvider,
++                        mActivityTabProvider.asObservable(),
++                        bottomSheetController));
++        providers.addAll(mButtonDataProviders);
++        mButtonDataProviders = providers;
+     }
+ 
+     /**
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index e3f9bb1..9e076a6 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -2892,6 +2892,7 @@ source_set("browser") {
+       "//chrome/browser/lens:impl",
+       "//chrome/browser/partnerbookmarks:android_impl",
+       "//chrome/browser/privacy:secure_dns_bridge",
++      "//chrome/browser/sechromium/android",
+       "//chrome/browser/translate/android:android_impl",
+       "//chrome/browser/ui:screen_capture_notification_ui_stub",
+       "//chrome/browser/ui/android",
+diff --git a/chrome/browser/sechromium/android/BUILD.gn b/chrome/browser/sechromium/android/BUILD.gn
+new file mode 100644
+index 0000000..c546a00
+--- /dev/null
++++ b/chrome/browser/sechromium/android/BUILD.gn
+@@ -0,0 +1,73 @@
++# Copyright 2026 The Sechromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//build/config/android/rules.gni")
++import("//third_party/jni_zero/jni_zero.gni")
++
++android_library("java") {
++  sources = [
++    "java/src/org/chromium/chrome/browser/sechromium/script_blocker/Capabilities.java",
++    "java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerBridge.java",
++    "java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerButtonController.java",
++    "java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerIconDrawable.java",
++    "java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSettings.java",
++    "java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java",
++    "java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSitesFragment.java",
++  ]
++
++  deps = [
++    ":java_resources",
++    "//base:base_java",
++    "//base:log_java",
++    "//base:supplier_java",
++    "//base:tasks_java",
++    "//build/android:build_java",
++    "//chrome/browser/profiles/android:java",
++    "//chrome/browser/settings:factory_java",
++    "//chrome/browser/settings:java",
++    "//chrome/browser/tab:java",
++    "//chrome/browser/ui/android/toolbar:optional_button_java",
++    "//components/browser_ui/bottomsheet/android:java",
++    "//components/browser_ui/settings/android:java",
++    "//content/public/android:content_java",
++    "//third_party/androidx:androidx_activity_activity_java",
++    "//third_party/androidx:androidx_annotation_annotation_java",
++    "//third_party/androidx:androidx_appcompat_appcompat_java",
++    "//third_party/androidx:androidx_appcompat_appcompat_resources_java",
++    "//third_party/androidx:androidx_fragment_fragment_java",
++    "//third_party/androidx:androidx_preference_preference_java",
++    "//third_party/jni_zero:jni_zero_java",
++    "//ui/android:ui_no_recycler_view_java",
++    "//url:gurl_java",
++  ]
++
++  srcjar_deps = [ ":jni_headers" ]
++  resources_package = "org.chromium.chrome.browser.sechromium"
++}
++
++android_resources("java_resources") {
++  sources = [
++    "java/res/drawable/ic_script_blocker_24dp.xml",
++    "java/res/drawable/ic_script_blocker_off_24dp.xml",
++    "java/res/values-de/strings.xml",
++    "java/res/values/strings.xml",
++  ]
++}
++
++generate_jni("jni_headers") {
++  sources = [ "java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerBridge.java" ]
++}
++
++source_set("android") {
++  sources = [ "script_blocker_bridge.cc" ]
++
++  deps = [
++    ":jni_headers",
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/sechromium/script_blocker",
++    "//content/public/browser",
++    "//url",
++  ]
++}
+diff --git a/chrome/browser/sechromium/android/java/res/drawable/ic_script_blocker_24dp.xml b/chrome/browser/sechromium/android/java/res/drawable/ic_script_blocker_24dp.xml
+new file mode 100644
+index 0000000..59f7da1
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/res/drawable/ic_script_blocker_24dp.xml
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Copyright 2026 The Sechromium Authors
++     Use of this source code is governed by a BSD-style license that can be
++     found in the LICENSE file. -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:strokeColor="#FF000000"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:pathData="M8.5,4.5C7,4.5 6.5,5.2 6.5,6.5L6.5,9.8C6.5,11 5.8,12 4.5,12C5.8,12 6.5,13 6.5,14.2L6.5,17.5C6.5,18.8 7,19.5 8.5,19.5M15.5,4.5C17,4.5 17.5,5.2 17.5,6.5L17.5,9.8C17.5,11 18.2,12 19.5,12C18.2,12 17.5,13 17.5,14.2L17.5,17.5C17.5,18.8 17,19.5 15.5,19.5" />
++</vector>
+diff --git a/chrome/browser/sechromium/android/java/res/drawable/ic_script_blocker_off_24dp.xml b/chrome/browser/sechromium/android/java/res/drawable/ic_script_blocker_off_24dp.xml
+new file mode 100644
+index 0000000..f25979a
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/res/drawable/ic_script_blocker_off_24dp.xml
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Copyright 2026 The Sechromium Authors
++     Use of this source code is governed by a BSD-style license that can be
++     found in the LICENSE file. -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:strokeColor="#FF000000"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:pathData="M8.5,4.5C7,4.5 6.5,5.2 6.5,6.5L6.5,9.8C6.5,11 5.8,12 4.5,12C5.8,12 6.5,13 6.5,14.2L6.5,17.5C6.5,18.8 7,19.5 8.5,19.5M15.5,4.5C17,4.5 17.5,5.2 17.5,6.5L17.5,9.8C17.5,11 18.2,12 19.5,12C18.2,12 17.5,13 17.5,14.2L17.5,17.5C17.5,18.8 17,19.5 15.5,19.5M3.5,3.5L20.5,20.5" />
++</vector>
+diff --git a/chrome/browser/sechromium/android/java/res/values-de/strings.xml b/chrome/browser/sechromium/android/java/res/values-de/strings.xml
+new file mode 100644
+index 0000000..95b2c8d
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/res/values-de/strings.xml
+@@ -0,0 +1,80 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Copyright 2026 The Sechromium Authors
++     Use of this source code is governed by a BSD-style license that can be
++     found in the LICENSE file. -->
++<resources>
++    <string name="script_blocker_title">Script Blocker</string>
++    <string name="script_blocker_summary">Skripte und andere aktive Inhalte pro Website blockieren</string>
++    <string name="script_blocker_button_description">Script Blocker</string>
++    <string name="script_blocker_button_description_off">Script Blocker (aus)</string>
++    <string name="script_blocker_sheet_opened">Script Blocker geöffnet</string>
++    <string name="script_blocker_sheet_closed">Script Blocker geschlossen</string>
++    <string name="script_blocker_sheet_off">Der Script Blocker ist ausgeschaltet. Alle Inhalte sind erlaubt.</string>
++    <string name="script_blocker_turn_on">Einschalten</string>
++    <string name="script_blocker_no_sites">Auf dieser Seite wird keine Berechtigung benötigt.</string>
++    <string name="script_blocker_level_default">Standard</string>
++    <string name="script_blocker_level_trusted_temporary">Vertraut (temporär)</string>
++    <string name="script_blocker_level_trusted">Vertraut</string>
++    <string name="script_blocker_level_untrusted">Nicht vertraut</string>
++    <string name="script_blocker_level_custom">Benutzerdefiniert…</string>
++    <string name="script_blocker_level_custom_short">Benutzerdefiniert</string>
++    <string name="script_blocker_edit_custom">Berechtigungen bearbeiten</string>
++    <string name="script_blocker_status_blocked">Blockiert: %1$s</string>
++    <string name="script_blocker_status_nothing_blocked">Nichts blockiert</string>
++    <string name="script_blocker_status_temporary">temporär</string>
++    <string name="script_blocker_status_auto">als besuchte Seite vertraut</string>
++    <string name="script_blocker_status_context">benutzerdefiniert auf %1$s</string>
++    <string name="script_blocker_trust_page">Dieser Seite temporär vertrauen</string>
++    <string name="script_blocker_revoke_temporary">Temporäre Berechtigungen widerrufen</string>
++    <string name="script_blocker_revoke_done">Temporäre Berechtigungen widerrufen</string>
++    <string name="script_blocker_settings">Script-Blocker-Einstellungen</string>
++    <string name="script_blocker_custom_title">Berechtigungen für %1$s</string>
++    <string name="script_blocker_custom_temporary">Nur temporär</string>
++    <string name="script_blocker_custom_context">Nur beim Besuch von %1$s</string>
++    <string name="script_blocker_capabilities_none">Nichts erlaubt</string>
++    <string name="script_blocker_cap_script">Skripte</string>
++    <string name="script_blocker_cap_object">Plugins (object, embed)</string>
++    <string name="script_blocker_cap_media">Audio und Video</string>
++    <string name="script_blocker_cap_frame">Frames</string>
++    <string name="script_blocker_cap_font">Webschriften</string>
++    <string name="script_blocker_cap_wasm">WebAssembly</string>
++    <string name="script_blocker_cap_webgl">WebGL</string>
++    <string name="script_blocker_cap_fetch">Fetch und XHR</string>
++    <string name="script_blocker_cap_ping">Pings und Beacons</string>
++    <string name="script_blocker_cap_noscript">Noscript-Inhalte anzeigen</string>
++    <string name="script_blocker_cap_lazy_load">Verzögertes Laden</string>
++    <string name="script_blocker_cap_unchecked_css">Ungeprüftes CSS</string>
++    <string name="script_blocker_cap_lan">Lokales Netzwerk</string>
++    <string name="script_blocker_cap_other">Sonstiges</string>
++    <string name="script_blocker_enabled">Inhalte blockieren</string>
++    <string name="script_blocker_enabled_summary">Websites erhalten nur die Berechtigungen ihrer Vertrauensstufe</string>
++    <string name="script_blocker_auto_allow_top">Besuchten Seiten vertrauen</string>
++    <string name="script_blocker_auto_allow_top_summary">Websites ohne Regel wird vertraut, solange Sie sie besuchen; eingebettete Inhalte bleiben eingeschränkt</string>
++    <string name="script_blocker_sites">Website-Berechtigungen</string>
++    <string name="script_blocker_presets">Vertrauensstufen</string>
++    <string name="script_blocker_data">Daten</string>
++    <string name="script_blocker_import">Einstellungen importieren</string>
++    <string name="script_blocker_import_summary">Aus einer JSON-Einstellungsdatei oder einer Liste von Websites</string>
++    <string name="script_blocker_import_mode_message">Importierte Regeln mit Ihren Regeln zusammenführen oder alle Ihre Regeln ersetzen?</string>
++    <string name="script_blocker_import_merge">Zusammenführen</string>
++    <string name="script_blocker_import_replace">Ersetzen</string>
++    <string name="script_blocker_import_done">Importiert: %1$d vertraut, %2$d nicht vertraut, %3$d benutzerdefiniert</string>
++    <string name="script_blocker_import_failed">Diese Datei konnte nicht importiert werden</string>
++    <string name="script_blocker_export">Einstellungen exportieren</string>
++    <string name="script_blocker_export_summary">Vertrauensstufen und Website-Regeln als JSON-Datei speichern</string>
++    <string name="script_blocker_export_done">Einstellungen exportiert</string>
++    <string name="script_blocker_export_failed">Die Einstellungen konnten nicht exportiert werden</string>
++    <string name="script_blocker_add_site">Website hinzufügen</string>
++    <string name="script_blocker_add_site_hint">example.com</string>
++    <string name="script_blocker_add_site_invalid">Dies ist keine gültige Website</string>
++    <string name="script_blocker_remove">Entfernen</string>
++    <string name="script_blocker_secure_only">nur HTTPS</string>
++    <plurals name="script_blocker_button_description_blocked">
++        <item quantity="one">Script Blocker: %d Website blockiert</item>
++        <item quantity="other">Script Blocker: %d Websites blockiert</item>
++    </plurals>
++    <plurals name="script_blocker_sites_count">
++        <item quantity="one">%d Website</item>
++        <item quantity="other">%d Websites</item>
++    </plurals>
++</resources>
+diff --git a/chrome/browser/sechromium/android/java/res/values/strings.xml b/chrome/browser/sechromium/android/java/res/values/strings.xml
+new file mode 100644
+index 0000000..534653d
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/res/values/strings.xml
+@@ -0,0 +1,80 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Copyright 2026 The Sechromium Authors
++     Use of this source code is governed by a BSD-style license that can be
++     found in the LICENSE file. -->
++<resources>
++    <string name="script_blocker_title">Script Blocker</string>
++    <string name="script_blocker_summary">Block scripts and other active content per site</string>
++    <string name="script_blocker_button_description">Script Blocker</string>
++    <string name="script_blocker_button_description_off">Script Blocker (off)</string>
++    <string name="script_blocker_sheet_opened">Script Blocker opened</string>
++    <string name="script_blocker_sheet_closed">Script Blocker closed</string>
++    <string name="script_blocker_sheet_off">The Script Blocker is off. All content is allowed.</string>
++    <string name="script_blocker_turn_on">Turn on</string>
++    <string name="script_blocker_no_sites">Nothing on this page needs a permission.</string>
++    <string name="script_blocker_level_default">Default</string>
++    <string name="script_blocker_level_trusted_temporary">Trusted (temporarily)</string>
++    <string name="script_blocker_level_trusted">Trusted</string>
++    <string name="script_blocker_level_untrusted">Untrusted</string>
++    <string name="script_blocker_level_custom">Custom…</string>
++    <string name="script_blocker_level_custom_short">Custom</string>
++    <string name="script_blocker_edit_custom">Edit permissions</string>
++    <string name="script_blocker_status_blocked">Blocked: %1$s</string>
++    <string name="script_blocker_status_nothing_blocked">Nothing blocked</string>
++    <string name="script_blocker_status_temporary">temporary</string>
++    <string name="script_blocker_status_auto">trusted as the visited page</string>
++    <string name="script_blocker_status_context">custom on %1$s</string>
++    <string name="script_blocker_trust_page">Trust this page temporarily</string>
++    <string name="script_blocker_revoke_temporary">Revoke temporary permissions</string>
++    <string name="script_blocker_revoke_done">Temporary permissions revoked</string>
++    <string name="script_blocker_settings">Script Blocker settings</string>
++    <string name="script_blocker_custom_title">Permissions for %1$s</string>
++    <string name="script_blocker_custom_temporary">Only temporarily</string>
++    <string name="script_blocker_custom_context">Only when visiting %1$s</string>
++    <string name="script_blocker_capabilities_none">Nothing allowed</string>
++    <string name="script_blocker_cap_script">Scripts</string>
++    <string name="script_blocker_cap_object">Plugins (object, embed)</string>
++    <string name="script_blocker_cap_media">Audio and video</string>
++    <string name="script_blocker_cap_frame">Frames</string>
++    <string name="script_blocker_cap_font">Web fonts</string>
++    <string name="script_blocker_cap_wasm">WebAssembly</string>
++    <string name="script_blocker_cap_webgl">WebGL</string>
++    <string name="script_blocker_cap_fetch">Fetch and XHR</string>
++    <string name="script_blocker_cap_ping">Pings and beacons</string>
++    <string name="script_blocker_cap_noscript">Show noscript content</string>
++    <string name="script_blocker_cap_lazy_load">Lazy loading</string>
++    <string name="script_blocker_cap_unchecked_css">Unchecked CSS</string>
++    <string name="script_blocker_cap_lan">Local network</string>
++    <string name="script_blocker_cap_other">Other</string>
++    <string name="script_blocker_enabled">Block content</string>
++    <string name="script_blocker_enabled_summary">Sites get only the permissions of their trust level</string>
++    <string name="script_blocker_auto_allow_top">Trust visited pages</string>
++    <string name="script_blocker_auto_allow_top_summary">Sites without a rule are trusted while you visit them; embedded content stays restricted</string>
++    <string name="script_blocker_sites">Site permissions</string>
++    <string name="script_blocker_presets">Trust levels</string>
++    <string name="script_blocker_data">Data</string>
++    <string name="script_blocker_import">Import settings</string>
++    <string name="script_blocker_import_summary">From a JSON settings file or a list of sites</string>
++    <string name="script_blocker_import_mode_message">Merge the imported rules with your rules, or replace all your rules?</string>
++    <string name="script_blocker_import_merge">Merge</string>
++    <string name="script_blocker_import_replace">Replace</string>
++    <string name="script_blocker_import_done">Imported: %1$d trusted, %2$d untrusted, %3$d custom</string>
++    <string name="script_blocker_import_failed">This file could not be imported</string>
++    <string name="script_blocker_export">Export settings</string>
++    <string name="script_blocker_export_summary">Save trust levels and site rules as a JSON file</string>
++    <string name="script_blocker_export_done">Settings exported</string>
++    <string name="script_blocker_export_failed">The settings could not be exported</string>
++    <string name="script_blocker_add_site">Add site</string>
++    <string name="script_blocker_add_site_hint">example.com</string>
++    <string name="script_blocker_add_site_invalid">This is not a valid site</string>
++    <string name="script_blocker_remove">Remove</string>
++    <string name="script_blocker_secure_only">HTTPS only</string>
++    <plurals name="script_blocker_button_description_blocked">
++        <item quantity="one">Script Blocker: %d site blocked</item>
++        <item quantity="other">Script Blocker: %d sites blocked</item>
++    </plurals>
++    <plurals name="script_blocker_sites_count">
++        <item quantity="one">%d site</item>
++        <item quantity="other">%d sites</item>
++    </plurals>
++</resources>
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/Capabilities.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/Capabilities.java
+new file mode 100644
+index 0000000..631e6c3
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/Capabilities.java
+@@ -0,0 +1,127 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.sechromium.script_blocker;
++
++import android.content.Context;
++import android.content.DialogInterface;
++import android.widget.CheckBox;
++import android.widget.LinearLayout;
++
++import androidx.appcompat.app.AlertDialog;
++
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.sechromium.R;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Names of capabilities and the dialog that edits a set of them. */
++@NullMarked
++final class Capabilities {
++    /** Called with the chosen capabilities and the state of the dialog's extra options. */
++    interface Callback {
++        void onChosen(int capabilities, boolean[] options);
++    }
++
++    private static final int[] NAME_IDS = {
++        R.string.script_blocker_cap_script,
++        R.string.script_blocker_cap_object,
++        R.string.script_blocker_cap_media,
++        R.string.script_blocker_cap_frame,
++        R.string.script_blocker_cap_font,
++        R.string.script_blocker_cap_wasm,
++        R.string.script_blocker_cap_webgl,
++        R.string.script_blocker_cap_fetch,
++        R.string.script_blocker_cap_ping,
++        R.string.script_blocker_cap_noscript,
++        R.string.script_blocker_cap_lazy_load,
++        R.string.script_blocker_cap_unchecked_css,
++        R.string.script_blocker_cap_lan,
++        R.string.script_blocker_cap_other,
++    };
++
++    private Capabilities() {}
++
++    static String[] names(Context context) {
++        String[] names = new String[NAME_IDS.length];
++        for (int i = 0; i < NAME_IDS.length; i++) names[i] = context.getString(NAME_IDS[i]);
++        return names;
++    }
++
++    /** A comma-separated list of the capabilities in |capabilities|, or |emptyText|. */
++    static String describe(Context context, int capabilities, String emptyText) {
++        List<String> parts = new ArrayList<>();
++        for (int i = 0; i < NAME_IDS.length; i++) {
++            if ((capabilities & (1 << i)) != 0) parts.add(context.getString(NAME_IDS[i]));
++        }
++        return parts.isEmpty() ? emptyText : String.join(", ", parts);
++    }
++
++    /**
++     * Shows a dialog to choose capabilities.
++     *
++     * @param title The dialog title.
++     * @param capabilities The initially chosen capabilities.
++     * @param optionLabels Labels of extra check boxes below the list (may be empty).
++     * @param optionValues Their initial states.
++     */
++    static void showDialog(
++            Context context,
++            String title,
++            int capabilities,
++            String[] optionLabels,
++            boolean[] optionValues,
++            Callback callback,
++            @Nullable Runnable onCancel) {
++        String[] names = names(context);
++        boolean[] checked = new boolean[names.length];
++        for (int i = 0; i < names.length; i++) checked[i] = (capabilities & (1 << i)) != 0;
++
++        AlertDialog.Builder builder =
++                new AlertDialog.Builder(context)
++                        .setTitle(title)
++                        .setMultiChoiceItems(
++                                names,
++                                checked,
++                                (dialog, which, isChecked) -> checked[which] = isChecked);
++
++        CheckBox[] boxes = new CheckBox[optionLabels.length];
++        if (optionLabels.length > 0) {
++            LinearLayout options = new LinearLayout(context);
++            options.setOrientation(LinearLayout.VERTICAL);
++            int padding = Math.round(20 * context.getResources().getDisplayMetrics().density);
++            options.setPadding(padding, padding / 2, padding, 0);
++            for (int i = 0; i < optionLabels.length; i++) {
++                boxes[i] = new CheckBox(context);
++                boxes[i].setText(optionLabels[i]);
++                boxes[i].setChecked(optionValues[i]);
++                options.addView(boxes[i]);
++            }
++            builder.setView(options);
++        }
++
++        boolean[] accepted = new boolean[1];
++        builder.setPositiveButton(
++                android.R.string.ok,
++                (DialogInterface dialog, int which) -> {
++                    accepted[0] = true;
++                    int result = 0;
++                    for (int i = 0; i < checked.length; i++) {
++                        if (checked[i]) result |= 1 << i;
++                    }
++                    boolean[] options = new boolean[boxes.length];
++                    for (int i = 0; i < boxes.length; i++) options[i] = boxes[i].isChecked();
++                    callback.onChosen(result, options);
++                });
++        builder.setNegativeButton(android.R.string.cancel, null);
++        builder.setOnDismissListener(
++                dialog -> {
++                    if (!accepted[0] && onCancel != null) onCancel.run();
++                });
++        AlertDialog dialog = builder.create();
++        dialog.show();
++    }
++}
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerBridge.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerBridge.java
+new file mode 100644
+index 0000000..255c1ce
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerBridge.java
+@@ -0,0 +1,189 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.sechromium.script_blocker;
++
++import org.jni_zero.CalledByNative;
++import org.jni_zero.JniType;
++import org.jni_zero.NativeMethods;
++
++import org.chromium.base.ObserverList;
++import org.chromium.base.ThreadUtils;
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.chrome.browser.profiles.Profile;
++import org.chromium.content_public.browser.WebContents;
++
++/**
++ * Access to the native Script Blocker (chrome/browser/sechromium/script_blocker). All methods must
++ * be called on the UI thread. Structured results are passed as JSON strings.
++ */
++@NullMarked
++public final class ScriptBlockerBridge {
++    /** Trust levels; the values match script_blocker::TrustLevel. */
++    public static final int LEVEL_DEFAULT = 0;
++
++    public static final int LEVEL_TRUSTED = 1;
++    public static final int LEVEL_UNTRUSTED = 2;
++    public static final int LEVEL_CUSTOM = 3;
++
++    /** Capability bits; the values match script_blocker::Capability. */
++    public static final int CAP_SCRIPT = 1 << 0;
++
++    public static final int CAP_OBJECT = 1 << 1;
++    public static final int CAP_MEDIA = 1 << 2;
++    public static final int CAP_FRAME = 1 << 3;
++    public static final int CAP_FONT = 1 << 4;
++    public static final int CAP_WASM = 1 << 5;
++    public static final int CAP_WEBGL = 1 << 6;
++    public static final int CAP_FETCH = 1 << 7;
++    public static final int CAP_PING = 1 << 8;
++    public static final int CAP_NOSCRIPT = 1 << 9;
++    public static final int CAP_LAZY_LOAD = 1 << 10;
++    public static final int CAP_UNCHECKED_CSS = 1 << 11;
++    public static final int CAP_LAN = 1 << 12;
++    public static final int CAP_OTHER = 1 << 13;
++    public static final int CAPABILITY_COUNT = 14;
++
++    /** Observes changes of what was blocked on a page. */
++    public interface PageObserver {
++        void onPageStateChanged(WebContents webContents);
++    }
++
++    private static final ObserverList<PageObserver> sObservers = new ObserverList<>();
++    private static boolean sInitialized;
++
++    private ScriptBlockerBridge() {}
++
++    public static void addPageObserver(PageObserver observer) {
++        ThreadUtils.assertOnUiThread();
++        if (!sInitialized) {
++            sInitialized = true;
++            ScriptBlockerBridgeJni.get().init();
++        }
++        sObservers.addObserver(observer);
++    }
++
++    public static void removePageObserver(PageObserver observer) {
++        sObservers.removeObserver(observer);
++    }
++
++    @CalledByNative
++    private static void onPageStateChanged(
++            @JniType("content::WebContents*") WebContents webContents) {
++        for (PageObserver observer : sObservers) {
++            observer.onPageStateChanged(webContents);
++        }
++    }
++
++    /** Number of sites with blocked content on the page shown in |webContents|. */
++    public static int getBlockedCount(WebContents webContents) {
++        return ScriptBlockerBridgeJni.get().getBlockedCount(webContents);
++    }
++
++    /** The sites seen on the page, with their rules, as JSON (see the native bridge). */
++    public static String getPageState(WebContents webContents) {
++        return ScriptBlockerBridgeJni.get().getPageState(webContents);
++    }
++
++    /** Trusts every site of the page temporarily that has no rule yet. */
++    public static void trustPageTemporarily(WebContents webContents) {
++        ScriptBlockerBridgeJni.get().trustPageTemporarily(webContents);
++    }
++
++    /** Sets the rule for a site key; returns false if the key is not valid. */
++    public static boolean setRule(
++            Profile profile, String key, int level, int capabilities, boolean temporary) {
++        return ScriptBlockerBridgeJni.get().setRule(profile, key, level, capabilities, temporary);
++    }
++
++    /** Sets (capabilities >= 0) or removes (capabilities < 0) a per-top-site override. */
++    public static void setContextualRule(
++            Profile profile, String key, String contextKey, int capabilities, boolean temporary) {
++        ScriptBlockerBridgeJni.get()
++                .setContextualRule(profile, key, contextKey, capabilities, temporary);
++    }
++
++    public static void revokeTemporary(Profile profile) {
++        ScriptBlockerBridgeJni.get().revokeTemporary(profile);
++    }
++
++    /** Options, presets and all site rules as JSON. */
++    public static String getSettings(Profile profile) {
++        return ScriptBlockerBridgeJni.get().getSettings(profile);
++    }
++
++    public static void setPresetCapabilities(Profile profile, int level, int capabilities) {
++        ScriptBlockerBridgeJni.get().setPresetCapabilities(profile, level, capabilities);
++    }
++
++    public static boolean isEnforced(Profile profile) {
++        return ScriptBlockerBridgeJni.get().isEnforced(profile);
++    }
++
++    public static void setEnforced(Profile profile, boolean enforced) {
++        ScriptBlockerBridgeJni.get().setEnforced(profile, enforced);
++    }
++
++    public static void setAutoAllowTop(Profile profile, boolean autoAllowTop) {
++        ScriptBlockerBridgeJni.get().setAutoAllowTop(profile, autoAllowTop);
++    }
++
++    /** Imports a settings file; returns the result as JSON. */
++    public static String importSettings(Profile profile, String text, boolean replace) {
++        return ScriptBlockerBridgeJni.get().importSettings(profile, text, replace);
++    }
++
++    public static String exportSettings(Profile profile) {
++        return ScriptBlockerBridgeJni.get().exportSettings(profile);
++    }
++
++    @NativeMethods
++    interface Natives {
++        void init();
++
++        int getBlockedCount(@JniType("content::WebContents*") WebContents webContents);
++
++        @JniType("std::string")
++        String getPageState(@JniType("content::WebContents*") WebContents webContents);
++
++        void trustPageTemporarily(@JniType("content::WebContents*") WebContents webContents);
++
++        boolean setRule(
++                @JniType("Profile*") Profile profile,
++                @JniType("std::string") String key,
++                int level,
++                int capabilities,
++                boolean temporary);
++
++        void setContextualRule(
++                @JniType("Profile*") Profile profile,
++                @JniType("std::string") String key,
++                @JniType("std::string") String contextKey,
++                int capabilities,
++                boolean temporary);
++
++        void revokeTemporary(@JniType("Profile*") Profile profile);
++
++        @JniType("std::string")
++        String getSettings(@JniType("Profile*") Profile profile);
++
++        void setPresetCapabilities(
++                @JniType("Profile*") Profile profile, int level, int capabilities);
++
++        boolean isEnforced(@JniType("Profile*") Profile profile);
++
++        void setEnforced(@JniType("Profile*") Profile profile, boolean enforced);
++
++        void setAutoAllowTop(@JniType("Profile*") Profile profile, boolean autoAllowTop);
++
++        @JniType("std::string")
++        String importSettings(
++                @JniType("Profile*") Profile profile,
++                @JniType("std::string") String text,
++                boolean replace);
++
++        @JniType("std::string")
++        String exportSettings(@JniType("Profile*") Profile profile);
++    }
++}
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerButtonController.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerButtonController.java
+new file mode 100644
+index 0000000..29a98e8
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerButtonController.java
+@@ -0,0 +1,165 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.sechromium.script_blocker;
++
++import android.content.Context;
++import android.view.View;
++
++import org.chromium.base.supplier.NullableObservableSupplier;
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.sechromium.R;
++import org.chromium.chrome.browser.tab.CurrentTabObserver;
++import org.chromium.chrome.browser.tab.Tab;
++import org.chromium.chrome.browser.tab.TabObserver;
++import org.chromium.chrome.browser.toolbar.optional_button.BaseButtonDataProvider;
++import org.chromium.chrome.browser.toolbar.optional_button.ButtonData.ButtonSpec;
++import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
++import org.chromium.content_public.browser.NavigationHandle;
++import org.chromium.content_public.browser.WebContents;
++import org.chromium.url.GURL;
++
++import java.util.function.Supplier;
++
++/**
++ * The Script Blocker button in the optional toolbar slot. It is shown on web pages, counts the
++ * sites with blocked content and opens the Script Blocker sheet.
++ */
++@NullMarked
++public class ScriptBlockerButtonController extends BaseButtonDataProvider
++        implements ScriptBlockerBridge.PageObserver {
++    private final Context mContext;
++    private final BottomSheetController mBottomSheetController;
++    private final CurrentTabObserver mCurrentTabObserver;
++    private boolean mNativeInitialized;
++    private int mBlockedCount;
++    private boolean mEnforced = true;
++    private @Nullable ScriptBlockerSheetContent mSheetContent;
++
++    /**
++     * @param context The activity context.
++     * @param activeTabSupplier Supplies the current tab.
++     * @param observableTabSupplier Notifies of changes of the current tab.
++     * @param bottomSheetController Shows the Script Blocker sheet.
++     */
++    public ScriptBlockerButtonController(
++            Context context,
++            Supplier<@Nullable Tab> activeTabSupplier,
++            NullableObservableSupplier<Tab> observableTabSupplier,
++            BottomSheetController bottomSheetController) {
++        super(
++                activeTabSupplier,
++                /* modalDialogManager= */ null,
++                new ButtonSpec.Builder(
++                                new ScriptBlockerIconDrawable(context, 0, true),
++                                context.getString(R.string.script_blocker_button_description),
++                                /* supportsTinting= */ true)
++                        .build());
++        mContext = context;
++        mBottomSheetController = bottomSheetController;
++        setShouldShowOnIncognitoTabs(true);
++        mCurrentTabObserver =
++                new CurrentTabObserver(
++                        observableTabSupplier,
++                        new TabObserver() {
++                            @Override
++                            public void onDidFinishNavigationInPrimaryMainFrame(
++                                    Tab tab, NavigationHandle navigation) {
++                                updateBadge();
++                            }
++
++                            @Override
++                            public void onContentChanged(Tab tab) {
++                                updateBadge();
++                            }
++                        },
++                        tab -> updateBadge());
++    }
++
++    @Override
++    public void onFinishNativeInitialization() {
++        mNativeInitialized = true;
++        ScriptBlockerBridge.addPageObserver(this);
++        updateBadge();
++    }
++
++    @Override
++    protected boolean shouldShowButton(@Nullable Tab tab) {
++        if (!super.shouldShowButton(tab)) return false;
++        if (tab.isNativePage()) return false;
++        return isWebUrl(tab.getUrl());
++    }
++
++    static boolean isWebUrl(GURL url) {
++        String scheme = url.getScheme();
++        return "http".equals(scheme) || "https".equals(scheme);
++    }
++
++    @Override
++    public void onClick(View view) {
++        Tab tab = mActiveTabSupplier.get();
++        if (!mNativeInitialized || tab == null || tab.getWebContents() == null) return;
++        if (mSheetContent != null) mSheetContent.close();
++        mSheetContent =
++                new ScriptBlockerSheetContent(
++                        mContext,
++                        tab,
++                        mBottomSheetController,
++                        () -> {
++                            mSheetContent = null;
++                            updateBadge();
++                        });
++        mSheetContent.show();
++    }
++
++    @Override
++    public void onPageStateChanged(WebContents webContents) {
++        Tab tab = mActiveTabSupplier.get();
++        if (tab == null || tab.getWebContents() != webContents) return;
++        updateBadge();
++        if (mSheetContent != null) mSheetContent.onPageStateChanged(webContents);
++    }
++
++    private void updateBadge() {
++        int count = 0;
++        boolean enforced = mEnforced;
++        Tab tab = mActiveTabSupplier.get();
++        if (mNativeInitialized && tab != null && !tab.isNativePage()) {
++            WebContents webContents = tab.getWebContents();
++            if (webContents != null) {
++                count = ScriptBlockerBridge.getBlockedCount(webContents);
++                enforced = ScriptBlockerBridge.isEnforced(tab.getProfile());
++            }
++        }
++        if (count == mBlockedCount && enforced == mEnforced) return;
++        mBlockedCount = count;
++        mEnforced = enforced;
++
++        String description =
++                !enforced
++                        ? mContext.getString(R.string.script_blocker_button_description_off)
++                        : count > 0
++                                ? mContext.getResources()
++                                        .getQuantityString(
++                                                R.plurals.script_blocker_button_description_blocked,
++                                                count,
++                                                count)
++                                : mContext.getString(R.string.script_blocker_button_description);
++        mButtonData.setButtonSpec(
++                new ButtonSpec.Builder(mButtonData.getButtonSpec())
++                        .setDrawable(new ScriptBlockerIconDrawable(mContext, count, enforced))
++                        .setContentDescription(description)
++                        .build());
++        notifyObservers(mButtonData.canShow());
++    }
++
++    @Override
++    public void destroy() {
++        if (mSheetContent != null) mSheetContent.close();
++        mCurrentTabObserver.destroy();
++        if (mNativeInitialized) ScriptBlockerBridge.removePageObserver(this);
++        super.destroy();
++    }
++}
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerIconDrawable.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerIconDrawable.java
+new file mode 100644
+index 0000000..6cc7ce5
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerIconDrawable.java
+@@ -0,0 +1,141 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.sechromium.script_blocker;
++
++import android.content.Context;
++import android.content.res.ColorStateList;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.ColorFilter;
++import android.graphics.Paint;
++import android.graphics.PixelFormat;
++import android.graphics.PorterDuff;
++import android.graphics.Rect;
++import android.graphics.Typeface;
++import android.graphics.drawable.Drawable;
++import android.text.TextPaint;
++
++import androidx.appcompat.content.res.AppCompatResources;
++
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.sechromium.R;
++
++import java.util.Locale;
++
++/**
++ * The toolbar icon of the Script Blocker with a badge that counts the sites with blocked content.
++ * Tinting applies to the icon only, so that the badge keeps its colors in every toolbar theme.
++ */
++@NullMarked
++final class ScriptBlockerIconDrawable extends Drawable {
++    private static final int BADGE_COLOR = 0xFFC5221F;
++    private static final int DISABLED_BADGE_COLOR = 0xFF757575;
++
++    private final Drawable mIcon;
++    private final int mCount;
++    private final boolean mEnforced;
++    private final float mBadgeRadius;
++    private final Paint mBadgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final TextPaint mTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++    private final Rect mTextBounds = new Rect();
++
++    ScriptBlockerIconDrawable(Context context, int count, boolean enforced) {
++        Drawable icon =
++                AppCompatResources.getDrawable(
++                        context,
++                        enforced
++                                ? R.drawable.ic_script_blocker_24dp
++                                : R.drawable.ic_script_blocker_off_24dp);
++        assert icon != null;
++        mIcon = icon.mutate();
++        mCount = count;
++        mEnforced = enforced;
++        float density = context.getResources().getDisplayMetrics().density;
++        mBadgeRadius = 7f * density;
++        mBadgePaint.setColor(enforced ? BADGE_COLOR : DISABLED_BADGE_COLOR);
++        mTextPaint.setColor(Color.WHITE);
++        mTextPaint.setTextAlign(Paint.Align.CENTER);
++        mTextPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
++        mTextPaint.setTextSize(9f * density);
++    }
++
++    int getCount() {
++        return mCount;
++    }
++
++    boolean isEnforced() {
++        return mEnforced;
++    }
++
++    @Override
++    public void draw(Canvas canvas) {
++        Rect bounds = getBounds();
++        mIcon.setBounds(bounds);
++        mIcon.draw(canvas);
++        if (mCount <= 0) return;
++
++        String text = mCount > 9 ? "9+" : String.format(Locale.getDefault(), "%d", mCount);
++        float cx = bounds.right - mBadgeRadius * 0.6f;
++        float cy = bounds.top + mBadgeRadius * 0.6f;
++        canvas.drawCircle(cx, cy, mBadgeRadius, mBadgePaint);
++        mTextPaint.getTextBounds(text, 0, text.length(), mTextBounds);
++        canvas.drawText(text, cx, cy + mTextBounds.height() / 2f, mTextPaint);
++    }
++
++    @Override
++    public int getIntrinsicWidth() {
++        return mIcon.getIntrinsicWidth();
++    }
++
++    @Override
++    public int getIntrinsicHeight() {
++        return mIcon.getIntrinsicHeight();
++    }
++
++    @Override
++    public void setAlpha(int alpha) {
++        mIcon.setAlpha(alpha);
++        mBadgePaint.setAlpha(alpha);
++        mTextPaint.setAlpha(alpha);
++        invalidateSelf();
++    }
++
++    @Override
++    public void setColorFilter(@Nullable ColorFilter colorFilter) {
++        mIcon.setColorFilter(colorFilter);
++        invalidateSelf();
++    }
++
++    @Override
++    public void setTintList(@Nullable ColorStateList tint) {
++        mIcon.setTintList(tint);
++        invalidateSelf();
++    }
++
++    @Override
++    public void setTintMode(PorterDuff.@Nullable Mode tintMode) {
++        if (tintMode != null) mIcon.setTintMode(tintMode);
++        invalidateSelf();
++    }
++
++    @Override
++    public boolean isStateful() {
++        return mIcon.isStateful();
++    }
++
++    @Override
++    protected boolean onStateChange(int[] state) {
++        boolean changed = mIcon.setState(state);
++        if (changed) invalidateSelf();
++        return changed;
++    }
++
++    @Override
++    @SuppressWarnings("deprecation")
++    public int getOpacity() {
++        return PixelFormat.TRANSLUCENT;
++    }
++}
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSettings.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSettings.java
+new file mode 100644
+index 0000000..cc7c1d4
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSettings.java
+@@ -0,0 +1,325 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.sechromium.script_blocker;
++
++import android.content.Context;
++import android.net.Uri;
++import android.os.Bundle;
++
++import androidx.activity.result.ActivityResultLauncher;
++import androidx.activity.result.contract.ActivityResultContracts;
++import androidx.appcompat.app.AlertDialog;
++import androidx.preference.Preference;
++import androidx.preference.PreferenceCategory;
++import androidx.preference.PreferenceScreen;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import org.chromium.base.ContextUtils;
++import org.chromium.base.Log;
++import org.chromium.base.supplier.MonotonicObservableSupplier;
++import org.chromium.base.supplier.ObservableSuppliers;
++import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
++import org.chromium.base.task.PostTask;
++import org.chromium.base.task.TaskTraits;
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.sechromium.R;
++import org.chromium.chrome.browser.settings.ChromeBaseSettingsFragment;
++import org.chromium.components.browser_ui.settings.ChromeSwitchPreference;
++import org.chromium.ui.widget.Toast;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++
++/** Script Blocker settings: options, presets, the site list and import/export. */
++@NullMarked
++public class ScriptBlockerSettings extends ChromeBaseSettingsFragment {
++    private static final String TAG = "ScriptBlocker";
++    private static final int MAX_IMPORT_BYTES = 8 * 1024 * 1024;
++    private static final String EXPORT_FILE_NAME = "script-blocker-settings.json";
++
++    private final SettableMonotonicObservableSupplier<String> mPageTitle =
++            ObservableSuppliers.createMonotonic();
++
++    private final ActivityResultLauncher<String[]> mImportLauncher =
++            registerForActivityResult(
++                    new ActivityResultContracts.OpenDocument(), this::onImportFileChosen);
++    private final ActivityResultLauncher<String> mExportLauncher =
++            registerForActivityResult(
++                    new ActivityResultContracts.CreateDocument("application/json"),
++                    this::onExportFileChosen);
++
++    private @Nullable ChromeSwitchPreference mEnforced;
++    private @Nullable ChromeSwitchPreference mAutoAllowTop;
++    private final Preference[] mPresets = new Preference[3];
++    private @Nullable Preference mSites;
++
++    @Override
++    public void onCreatePreferences(@Nullable Bundle savedInstanceState, @Nullable String rootKey) {
++        mPageTitle.set(getString(R.string.script_blocker_title));
++        Context context = getPreferenceManager().getContext();
++        PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(context);
++        setPreferenceScreen(screen);
++
++        mEnforced = new ChromeSwitchPreference(context);
++        mEnforced.setKey("enforced");
++        mEnforced.setTitle(R.string.script_blocker_enabled);
++        mEnforced.setSummary(R.string.script_blocker_enabled_summary);
++        mEnforced.setOnPreferenceChangeListener(
++                (preference, value) -> {
++                    ScriptBlockerBridge.setEnforced(getProfile(), (Boolean) value);
++                    return true;
++                });
++        screen.addPreference(mEnforced);
++
++        mAutoAllowTop = new ChromeSwitchPreference(context);
++        mAutoAllowTop.setKey("auto_allow_top");
++        mAutoAllowTop.setTitle(R.string.script_blocker_auto_allow_top);
++        mAutoAllowTop.setSummary(R.string.script_blocker_auto_allow_top_summary);
++        mAutoAllowTop.setOnPreferenceChangeListener(
++                (preference, value) -> {
++                    ScriptBlockerBridge.setAutoAllowTop(getProfile(), (Boolean) value);
++                    return true;
++                });
++        screen.addPreference(mAutoAllowTop);
++
++        mSites = new Preference(context);
++        mSites.setKey("sites");
++        mSites.setTitle(R.string.script_blocker_sites);
++        mSites.setFragment(ScriptBlockerSitesFragment.class.getName());
++        screen.addPreference(mSites);
++
++        PreferenceCategory presets = new PreferenceCategory(context);
++        presets.setKey("presets");
++        presets.setTitle(R.string.script_blocker_presets);
++        screen.addPreference(presets);
++        int[] presetTitles = {
++            R.string.script_blocker_level_default,
++            R.string.script_blocker_level_trusted,
++            R.string.script_blocker_level_untrusted,
++        };
++        for (int level = 0; level < 3; level++) {
++            final int presetLevel = level;
++            Preference preset = new Preference(context);
++            preset.setKey("preset_" + level);
++            preset.setTitle(presetTitles[level]);
++            preset.setOnPreferenceClickListener(
++                    preference -> {
++                        editPreset(presetLevel, preference.getTitle());
++                        return true;
++                    });
++            presets.addPreference(preset);
++            mPresets[level] = preset;
++        }
++
++        PreferenceCategory data = new PreferenceCategory(context);
++        data.setKey("data");
++        data.setTitle(R.string.script_blocker_data);
++        screen.addPreference(data);
++
++        Preference revoke = new Preference(context);
++        revoke.setKey("revoke_temporary");
++        revoke.setTitle(R.string.script_blocker_revoke_temporary);
++        revoke.setOnPreferenceClickListener(
++                preference -> {
++                    ScriptBlockerBridge.revokeTemporary(getProfile());
++                    showToast(getString(R.string.script_blocker_revoke_done));
++                    refresh();
++                    return true;
++                });
++        data.addPreference(revoke);
++
++        Preference importPreference = new Preference(context);
++        importPreference.setKey("import");
++        importPreference.setTitle(R.string.script_blocker_import);
++        importPreference.setSummary(R.string.script_blocker_import_summary);
++        importPreference.setOnPreferenceClickListener(
++                preference -> {
++                    mImportLauncher.launch(new String[] {"*/*"});
++                    return true;
++                });
++        data.addPreference(importPreference);
++
++        Preference exportPreference = new Preference(context);
++        exportPreference.setKey("export");
++        exportPreference.setTitle(R.string.script_blocker_export);
++        exportPreference.setSummary(R.string.script_blocker_export_summary);
++        exportPreference.setOnPreferenceClickListener(
++                preference -> {
++                    mExportLauncher.launch(EXPORT_FILE_NAME);
++                    return true;
++                });
++        data.addPreference(exportPreference);
++
++        refresh();
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        refresh();
++    }
++
++    private JSONObject settings() {
++        try {
++            return new JSONObject(ScriptBlockerBridge.getSettings(getProfile()));
++        } catch (JSONException e) {
++            return new JSONObject();
++        }
++    }
++
++    private void refresh() {
++        if (mEnforced == null || mAutoAllowTop == null || mSites == null) return;
++        JSONObject settings = settings();
++        mEnforced.setChecked(settings.optBoolean("enforced", true));
++        mAutoAllowTop.setChecked(settings.optBoolean("autoAllowTop", false));
++        String[] keys = {"defaultCapabilities", "trustedCapabilities", "untrustedCapabilities"};
++        String none = getString(R.string.script_blocker_capabilities_none);
++        for (int level = 0; level < 3; level++) {
++            mPresets[level].setSummary(
++                    Capabilities.describe(getContext(), settings.optInt(keys[level]), none));
++        }
++        JSONArray sites = settings.optJSONArray("sites");
++        int count = sites != null ? sites.length() : 0;
++        mSites.setSummary(
++                getResources()
++                        .getQuantityString(R.plurals.script_blocker_sites_count, count, count));
++    }
++
++    private void editPreset(int level, @Nullable CharSequence title) {
++        String[] keys = {"defaultCapabilities", "trustedCapabilities", "untrustedCapabilities"};
++        Capabilities.showDialog(
++                getContext(),
++                title != null ? title.toString() : "",
++                settings().optInt(keys[level]),
++                new String[0],
++                new boolean[0],
++                (capabilities, options) -> {
++                    ScriptBlockerBridge.setPresetCapabilities(getProfile(), level, capabilities);
++                    refresh();
++                },
++                null);
++    }
++
++    private void showToast(String text) {
++        Toast.makeText(getContext(), text, Toast.LENGTH_LONG).show();
++    }
++
++    private void onImportFileChosen(@Nullable Uri uri) {
++        if (uri == null) return;
++        PostTask.postTask(
++                TaskTraits.USER_BLOCKING_MAY_BLOCK,
++                () -> {
++                    String text = readText(uri);
++                    PostTask.postTask(TaskTraits.UI_DEFAULT, () -> onImportFileRead(text));
++                });
++    }
++
++    private static @Nullable String readText(Uri uri) {
++        try (InputStream in =
++                ContextUtils.getApplicationContext().getContentResolver().openInputStream(uri)) {
++            if (in == null) return null;
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            byte[] buffer = new byte[16384];
++            int read;
++            while ((read = in.read(buffer)) != -1) {
++                out.write(buffer, 0, read);
++                if (out.size() > MAX_IMPORT_BYTES) return null;
++            }
++            return new String(out.toByteArray(), StandardCharsets.UTF_8);
++        } catch (IOException | SecurityException e) {
++            Log.w(TAG, "Reading the import file failed", e);
++            return null;
++        }
++    }
++
++    private void onImportFileRead(@Nullable String text) {
++        if (!isAdded()) return;
++        if (text == null) {
++            showToast(getString(R.string.script_blocker_import_failed));
++            return;
++        }
++        new AlertDialog.Builder(getContext())
++                .setTitle(R.string.script_blocker_import)
++                .setMessage(R.string.script_blocker_import_mode_message)
++                .setPositiveButton(
++                        R.string.script_blocker_import_merge, (d, w) -> runImport(text, false))
++                .setNeutralButton(
++                        R.string.script_blocker_import_replace, (d, w) -> runImport(text, true))
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void runImport(String text, boolean replace) {
++        JSONObject result;
++        try {
++            result =
++                    new JSONObject(
++                            ScriptBlockerBridge.importSettings(getProfile(), text, replace));
++        } catch (JSONException e) {
++            result = new JSONObject();
++        }
++        if (!result.optBoolean("success")) {
++            showToast(getString(R.string.script_blocker_import_failed));
++            return;
++        }
++        showToast(
++                getString(
++                        R.string.script_blocker_import_done,
++                        result.optInt("trusted"),
++                        result.optInt("untrusted"),
++                        result.optInt("custom")));
++        refresh();
++    }
++
++    private void onExportFileChosen(@Nullable Uri uri) {
++        if (uri == null) return;
++        String text = ScriptBlockerBridge.exportSettings(getProfile());
++        PostTask.postTask(
++                TaskTraits.USER_BLOCKING_MAY_BLOCK,
++                () -> {
++                    boolean success = writeText(uri, text);
++                    PostTask.postTask(
++                            TaskTraits.UI_DEFAULT,
++                            () -> {
++                                if (!isAdded()) return;
++                                showToast(
++                                        getString(
++                                                success
++                                                        ? R.string.script_blocker_export_done
++                                                        : R.string.script_blocker_export_failed));
++                            });
++                });
++    }
++
++    private static boolean writeText(Uri uri, String text) {
++        if (text.isEmpty()) return false;
++        try (OutputStream out =
++                ContextUtils.getApplicationContext().getContentResolver().openOutputStream(uri)) {
++            if (out == null) return false;
++            out.write(text.getBytes(StandardCharsets.UTF_8));
++            return true;
++        } catch (IOException | SecurityException e) {
++            Log.w(TAG, "Writing the export file failed", e);
++            return false;
++        }
++    }
++
++    @Override
++    public MonotonicObservableSupplier<String> getPageTitle() {
++        return mPageTitle;
++    }
++
++    @Override
++    public @AnimationType int getAnimationType() {
++        return AnimationType.PROPERTY;
++    }
++}
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
+new file mode 100644
+index 0000000..d50aeac
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
+@@ -0,0 +1,468 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.sechromium.script_blocker;
++
++import android.content.Context;
++import android.graphics.Typeface;
++import android.util.TypedValue;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.AdapterView;
++import android.widget.ArrayAdapter;
++import android.widget.Button;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.Spinner;
++import android.widget.TextView;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.profiles.Profile;
++import org.chromium.chrome.browser.sechromium.R;
++import org.chromium.chrome.browser.settings.SettingsNavigationFactory;
++import org.chromium.chrome.browser.tab.Tab;
++import org.chromium.components.browser_ui.bottomsheet.BottomSheetContent;
++import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
++import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
++import org.chromium.components.browser_ui.bottomsheet.BottomSheetType;
++import org.chromium.content_public.browser.WebContents;
++
++/**
++ * The Script Blocker sheet: lists the sites of the current page with what was blocked and lets
++ * the user change their trust level. The page is reloaded when the sheet closes after a change.
++ */
++@NullMarked
++final class ScriptBlockerSheetContent implements BottomSheetContent {
++    // Positions in the level spinner.
++    private static final int CHOICE_DEFAULT = 0;
++    private static final int CHOICE_TRUSTED_TEMPORARY = 1;
++    private static final int CHOICE_TRUSTED = 2;
++    private static final int CHOICE_UNTRUSTED = 3;
++    private static final int CHOICE_CUSTOM = 4;
++
++    private final Context mContext;
++    private final Tab mTab;
++    private final BottomSheetController mController;
++    private final Runnable mOnClosed;
++    private final ScrollView mScrollView;
++    private final LinearLayout mContainer;
++    private final int mPadding;
++    private final BottomSheetObserver mSheetObserver;
++    private boolean mChanged;
++    private boolean mClosed;
++
++    ScriptBlockerSheetContent(
++            Context context, Tab tab, BottomSheetController controller, Runnable onClosed) {
++        mContext = context;
++        mTab = tab;
++        mController = controller;
++        mOnClosed = onClosed;
++        mPadding = dp(16);
++        mScrollView = new ScrollView(context);
++        mContainer = new LinearLayout(context);
++        mContainer.setOrientation(LinearLayout.VERTICAL);
++        mContainer.setPadding(mPadding, mPadding / 2, mPadding, mPadding);
++        mScrollView.addView(
++                mContainer,
++                new ViewGroup.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
++        mSheetObserver =
++                new BottomSheetObserver() {
++                    @Override
++                    public void onSheetClosed(int reason) {
++                        finish();
++                    }
++
++                    @Override
++                    public void onSheetContentChanged(@Nullable BottomSheetContent newContent) {
++                        if (newContent != ScriptBlockerSheetContent.this) finish();
++                    }
++                };
++        render();
++    }
++
++    void show() {
++        if (mController.requestShowContent(this, /* animate= */ true)) {
++            mController.addObserver(mSheetObserver);
++        } else {
++            mClosed = true;
++            mOnClosed.run();
++        }
++    }
++
++    void close() {
++        mController.hideContent(this, /* animate= */ true);
++        finish();
++    }
++
++    void onPageStateChanged(WebContents webContents) {
++        if (!mClosed && webContents == mTab.getWebContents()) render();
++    }
++
++    private void finish() {
++        if (mClosed) return;
++        mClosed = true;
++        mController.removeObserver(mSheetObserver);
++        if (mChanged && !mTab.isDestroyed()) mTab.reload();
++        mOnClosed.run();
++    }
++
++    private Profile profile() {
++        return mTab.getProfile();
++    }
++
++    private int dp(int value) {
++        return Math.round(value * mContext.getResources().getDisplayMetrics().density);
++    }
++
++    private TextView addText(CharSequence text, float sizeSp, boolean bold) {
++        TextView view = new TextView(mContext);
++        view.setText(text);
++        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
++        if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
++        mContainer.addView(view);
++        return view;
++    }
++
++    private Button addButton(int textId, View.OnClickListener listener) {
++        Button button = new Button(mContext);
++        button.setText(textId);
++        button.setAllCaps(false);
++        button.setOnClickListener(listener);
++        mContainer.addView(
++                button,
++                new LinearLayout.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
++        return button;
++    }
++
++    private void render() {
++        mContainer.removeAllViews();
++        WebContents webContents = mTab.getWebContents();
++        JSONObject state;
++        try {
++            state =
++                    new JSONObject(
++                            webContents != null
++                                    ? ScriptBlockerBridge.getPageState(webContents)
++                                    : "{}");
++        } catch (JSONException e) {
++            state = new JSONObject();
++        }
++
++        TextView title = addText(mContext.getString(R.string.script_blocker_title), 20, true);
++        title.setPadding(0, 0, 0, dp(4));
++
++        if (!state.optBoolean("enforced", true)) {
++            addText(mContext.getString(R.string.script_blocker_sheet_off), 14, false);
++            addButton(
++                    R.string.script_blocker_turn_on,
++                    v -> {
++                        ScriptBlockerBridge.setEnforced(profile(), true);
++                        mChanged = true;
++                        render();
++                    });
++            addFooter();
++            return;
++        }
++
++        String topKey = state.optString("topKey");
++        String topDomain = state.optString("topDomain");
++        JSONArray rows = state.optJSONArray("rows");
++        if (rows == null || rows.length() == 0) {
++            addText(mContext.getString(R.string.script_blocker_no_sites), 14, false);
++        } else {
++            for (int i = 0; i < rows.length(); i++) {
++                JSONObject row = rows.optJSONObject(i);
++                if (row != null) addRow(row, topKey, topDomain);
++            }
++        }
++
++        addButton(
++                R.string.script_blocker_trust_page,
++                v -> {
++                    WebContents contents = mTab.getWebContents();
++                    if (contents == null) return;
++                    ScriptBlockerBridge.trustPageTemporarily(contents);
++                    mChanged = true;
++                    close();
++                });
++        addButton(
++                R.string.script_blocker_revoke_temporary,
++                v -> {
++                    ScriptBlockerBridge.revokeTemporary(profile());
++                    mChanged = true;
++                    close();
++                });
++        addFooter();
++    }
++
++    private void addFooter() {
++        addButton(
++                R.string.script_blocker_settings,
++                v -> {
++                    close();
++                    SettingsNavigationFactory.createSettingsNavigation()
++                            .startSettings(mContext, ScriptBlockerSettings.class);
++                });
++    }
++
++    private void addRow(JSONObject row, String topKey, String topDomain) {
++        String domain = row.optString("domain");
++        String key = row.optString("key");
++        int level = row.optInt("level");
++        boolean temporary = row.optBoolean("temporary");
++        boolean autoTrusted = row.optBoolean("autoTrusted");
++        int capabilities = row.optInt("capabilities");
++        int blocked = row.optInt("blocked") & ~capabilities;
++        String contextKey = row.optString("contextKey");
++
++        View divider = new View(mContext);
++        divider.setBackgroundColor(0x1F000000);
++        LinearLayout.LayoutParams dividerParams =
++                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
++        dividerParams.setMargins(0, dp(8), 0, dp(8));
++        mContainer.addView(divider, dividerParams);
++
++        addText(domain, 16, true);
++
++        StringBuilder status = new StringBuilder();
++        status.append(
++                blocked != 0
++                        ? mContext.getString(
++                                R.string.script_blocker_status_blocked,
++                                Capabilities.describe(mContext, blocked, ""))
++                        : mContext.getString(R.string.script_blocker_status_nothing_blocked));
++        if (autoTrusted) {
++            status.append(" · ").append(mContext.getString(R.string.script_blocker_status_auto));
++        } else if (temporary) {
++            status.append(" · ")
++                    .append(mContext.getString(R.string.script_blocker_status_temporary));
++        }
++        if (!contextKey.isEmpty()) {
++            status.append(" · ")
++                    .append(
++                            mContext.getString(
++                                    R.string.script_blocker_status_context, topDomain));
++        }
++        addText(status, 13, false);
++
++        Spinner spinner = new Spinner(mContext);
++        ArrayAdapter<String> adapter =
++                new ArrayAdapter<>(
++                        mContext,
++                        android.R.layout.simple_spinner_item,
++                        new String[] {
++                            mContext.getString(R.string.script_blocker_level_default),
++                            mContext.getString(R.string.script_blocker_level_trusted_temporary),
++                            mContext.getString(R.string.script_blocker_level_trusted),
++                            mContext.getString(R.string.script_blocker_level_untrusted),
++                            mContext.getString(R.string.script_blocker_level_custom),
++                        });
++        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
++        spinner.setAdapter(adapter);
++        int current = currentChoice(level, temporary, autoTrusted);
++        spinner.setSelection(current, false);
++        spinner.setContentDescription(domain);
++        spinner.setOnItemSelectedListener(
++                new AdapterView.OnItemSelectedListener() {
++                    @Override
++                    public void onItemSelected(
++                            AdapterView<?> parent, View view, int position, long id) {
++                        if (position == current) return;
++                        applyChoice(
++                                position,
++                                key,
++                                domain,
++                                capabilities,
++                                temporary,
++                                topKey,
++                                topDomain,
++                                row.optBoolean("isTop"),
++                                contextKey);
++                    }
++
++                    @Override
++                    public void onNothingSelected(AdapterView<?> parent) {}
++                });
++        mContainer.addView(spinner);
++
++        if (level == ScriptBlockerBridge.LEVEL_CUSTOM) {
++            Button edit = new Button(mContext);
++            edit.setText(R.string.script_blocker_edit_custom);
++            edit.setAllCaps(false);
++            edit.setOnClickListener(
++                    v ->
++                            editCustom(
++                                    key,
++                                    domain,
++                                    capabilities,
++                                    temporary,
++                                    topKey,
++                                    topDomain,
++                                    row.optBoolean("isTop"),
++                                    contextKey));
++            mContainer.addView(edit);
++        }
++    }
++
++    private static int currentChoice(int level, boolean temporary, boolean autoTrusted) {
++        if (autoTrusted) return CHOICE_DEFAULT;
++        switch (level) {
++            case ScriptBlockerBridge.LEVEL_TRUSTED:
++                return temporary ? CHOICE_TRUSTED_TEMPORARY : CHOICE_TRUSTED;
++            case ScriptBlockerBridge.LEVEL_UNTRUSTED:
++                return CHOICE_UNTRUSTED;
++            case ScriptBlockerBridge.LEVEL_CUSTOM:
++                return CHOICE_CUSTOM;
++            default:
++                return CHOICE_DEFAULT;
++        }
++    }
++
++    private void applyChoice(
++            int choice,
++            String key,
++            String domain,
++            int capabilities,
++            boolean temporary,
++            String topKey,
++            String topDomain,
++            boolean isTop,
++            String contextKey) {
++        switch (choice) {
++            case CHOICE_DEFAULT:
++                ScriptBlockerBridge.setRule(
++                        profile(), key, ScriptBlockerBridge.LEVEL_DEFAULT, 0, false);
++                break;
++            case CHOICE_TRUSTED_TEMPORARY:
++                ScriptBlockerBridge.setRule(
++                        profile(), key, ScriptBlockerBridge.LEVEL_TRUSTED, 0, true);
++                break;
++            case CHOICE_TRUSTED:
++                ScriptBlockerBridge.setRule(
++                        profile(), key, ScriptBlockerBridge.LEVEL_TRUSTED, 0, false);
++                break;
++            case CHOICE_UNTRUSTED:
++                ScriptBlockerBridge.setRule(
++                        profile(), key, ScriptBlockerBridge.LEVEL_UNTRUSTED, 0, false);
++                break;
++            case CHOICE_CUSTOM:
++                editCustom(
++                        key, domain, capabilities, temporary, topKey, topDomain, isTop, contextKey);
++                return;
++            default:
++                return;
++        }
++        mChanged = true;
++        render();
++    }
++
++    private void editCustom(
++            String key,
++            String domain,
++            int capabilities,
++            boolean temporary,
++            String topKey,
++            String topDomain,
++            boolean isTop,
++            String contextKey) {
++        boolean offerContext = !isTop && !topKey.isEmpty();
++        String temporaryLabel = mContext.getString(R.string.script_blocker_custom_temporary);
++        String[] labels =
++                offerContext
++                        ? new String[] {
++                            temporaryLabel,
++                            mContext.getString(R.string.script_blocker_custom_context, topDomain)
++                        }
++                        : new String[] {temporaryLabel};
++        boolean[] values =
++                offerContext
++                        ? new boolean[] {temporary, !contextKey.isEmpty()}
++                        : new boolean[] {temporary};
++        Capabilities.showDialog(
++                mContext,
++                mContext.getString(R.string.script_blocker_custom_title, domain),
++                capabilities,
++                labels,
++                values,
++                (chosen, options) -> {
++                    boolean temp = options[0];
++                    boolean contextual = offerContext && options[1];
++                    if (contextual) {
++                        ScriptBlockerBridge.setContextualRule(profile(), key, topKey, chosen, temp);
++                    } else {
++                        if (!contextKey.isEmpty()) {
++                            ScriptBlockerBridge.setContextualRule(
++                                    profile(), key, contextKey, -1, temp);
++                        }
++                        ScriptBlockerBridge.setRule(
++                                profile(), key, ScriptBlockerBridge.LEVEL_CUSTOM, chosen, temp);
++                    }
++                    mChanged = true;
++                    render();
++                },
++                this::render);
++    }
++
++    // BottomSheetContent implementation.
++
++    @Override
++    public View getContentView() {
++        return mScrollView;
++    }
++
++    @Override
++    public @Nullable View getToolbarView() {
++        return null;
++    }
++
++    @Override
++    public int getVerticalScrollOffset() {
++        return mScrollView.getScrollY();
++    }
++
++    @Override
++    public void destroy() {}
++
++    @Override
++    public int getPriority() {
++        return ContentPriority.HIGH;
++    }
++
++    @Override
++    public BottomSheetType getSheetType() {
++        return new BottomSheetType.Builder().setUserInitiated(true).build();
++    }
++
++    @Override
++    public boolean swipeToDismissEnabled() {
++        return true;
++    }
++
++    @Override
++    public float getFullHeightRatio() {
++        return HeightMode.WRAP_CONTENT;
++    }
++
++    @Override
++    public int getSheetHalfHeightAccessibilityStringId() {
++        return R.string.script_blocker_sheet_opened;
++    }
++
++    @Override
++    public int getSheetFullHeightAccessibilityStringId() {
++        return R.string.script_blocker_sheet_opened;
++    }
++
++    @Override
++    public int getSheetClosedAccessibilityStringId() {
++        return R.string.script_blocker_sheet_closed;
++    }
++}
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSitesFragment.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSitesFragment.java
+new file mode 100644
+index 0000000..286b46f
+--- /dev/null
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSitesFragment.java
+@@ -0,0 +1,266 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.sechromium.script_blocker;
++
++import android.content.Context;
++import android.os.Bundle;
++import android.text.InputType;
++import android.widget.EditText;
++import android.widget.FrameLayout;
++
++import androidx.appcompat.app.AlertDialog;
++import androidx.preference.Preference;
++import androidx.preference.PreferenceScreen;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import org.chromium.base.supplier.MonotonicObservableSupplier;
++import org.chromium.base.supplier.ObservableSuppliers;
++import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.sechromium.R;
++import org.chromium.chrome.browser.settings.ChromeBaseSettingsFragment;
++import org.chromium.ui.widget.Toast;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Lists the per-site rules of the Script Blocker and lets the user add, change or remove them. */
++@NullMarked
++public class ScriptBlockerSitesFragment extends ChromeBaseSettingsFragment {
++    private static final String SECURE_PREFIX = "§:";
++
++    private final SettableMonotonicObservableSupplier<String> mPageTitle =
++            ObservableSuppliers.createMonotonic();
++
++    @Override
++    public void onCreatePreferences(@Nullable Bundle savedInstanceState, @Nullable String rootKey) {
++        mPageTitle.set(getString(R.string.script_blocker_sites));
++        setPreferenceScreen(
++                getPreferenceManager().createPreferenceScreen(getPreferenceManager().getContext()));
++        refresh();
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        refresh();
++    }
++
++    private void refresh() {
++        PreferenceScreen screen = getPreferenceScreen();
++        if (screen == null) return;
++        screen.removeAll();
++        Context context = getPreferenceManager().getContext();
++
++        Preference add = new Preference(context);
++        add.setKey("add_site");
++        add.setTitle(R.string.script_blocker_add_site);
++        add.setOnPreferenceClickListener(
++                preference -> {
++                    showAddDialog();
++                    return true;
++                });
++        screen.addPreference(add);
++
++        JSONArray sites;
++        try {
++            JSONObject settings = new JSONObject(ScriptBlockerBridge.getSettings(getProfile()));
++            sites = settings.optJSONArray("sites");
++        } catch (JSONException e) {
++            sites = null;
++        }
++        if (sites == null) return;
++
++        List<JSONObject> entries = new ArrayList<>();
++        for (int i = 0; i < sites.length(); i++) {
++            JSONObject site = sites.optJSONObject(i);
++            if (site != null) entries.add(site);
++        }
++        entries.sort(
++                (a, b) ->
++                        displayKey(a.optString("key"))
++                                .compareTo(displayKey(b.optString("key"))));
++
++        for (JSONObject site : entries) {
++            String key = site.optString("key");
++            Preference preference = new Preference(context);
++            preference.setTitle(displayKey(key));
++            preference.setSummary(describe(site));
++            preference.setOnPreferenceClickListener(
++                    p -> {
++                        showSiteDialog(site);
++                        return true;
++                    });
++            screen.addPreference(preference);
++        }
++    }
++
++    private static String displayKey(String key) {
++        return key.startsWith(SECURE_PREFIX) ? key.substring(SECURE_PREFIX.length()) : key;
++    }
++
++    private String describe(JSONObject site) {
++        Context context = getContext();
++        List<String> parts = new ArrayList<>();
++        int level = site.optInt("level");
++        if (level == ScriptBlockerBridge.LEVEL_TRUSTED) {
++            parts.add(getString(R.string.script_blocker_level_trusted));
++        } else if (level == ScriptBlockerBridge.LEVEL_UNTRUSTED) {
++            parts.add(getString(R.string.script_blocker_level_untrusted));
++        } else {
++            parts.add(
++                    getString(R.string.script_blocker_level_custom_short)
++                            + ": "
++                            + Capabilities.describe(
++                                    context,
++                                    site.optInt("capabilities"),
++                                    getString(R.string.script_blocker_capabilities_none)));
++        }
++        if (site.optString("key").startsWith(SECURE_PREFIX)) {
++            parts.add(getString(R.string.script_blocker_secure_only));
++        }
++        if (site.optBoolean("temporary")) {
++            parts.add(getString(R.string.script_blocker_status_temporary));
++        }
++        JSONArray contexts = site.optJSONArray("contexts");
++        if (contexts != null) {
++            for (int i = 0; i < contexts.length(); i++) {
++                JSONObject entry = contexts.optJSONObject(i);
++                if (entry == null) continue;
++                parts.add(
++                        getString(
++                                R.string.script_blocker_status_context,
++                                displayKey(entry.optString("key"))));
++            }
++        }
++        return String.join(" · ", parts);
++    }
++
++    private void showAddDialog() {
++        Context context = getContext();
++        EditText input = new EditText(context);
++        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
++        input.setHint(R.string.script_blocker_add_site_hint);
++        input.setSingleLine(true);
++        FrameLayout frame = new FrameLayout(context);
++        int padding = Math.round(20 * context.getResources().getDisplayMetrics().density);
++        frame.setPadding(padding, padding / 2, padding, 0);
++        frame.addView(input);
++        new AlertDialog.Builder(context)
++                .setTitle(R.string.script_blocker_add_site)
++                .setView(frame)
++                .setPositiveButton(
++                        R.string.script_blocker_level_trusted,
++                        (d, w) ->
++                                addSite(
++                                        input.getText().toString(),
++                                        ScriptBlockerBridge.LEVEL_TRUSTED))
++                .setNeutralButton(
++                        R.string.script_blocker_level_untrusted,
++                        (d, w) ->
++                                addSite(
++                                        input.getText().toString(),
++                                        ScriptBlockerBridge.LEVEL_UNTRUSTED))
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void addSite(String text, int level) {
++        String key = text.trim();
++        if (key.isEmpty()) return;
++        if (!ScriptBlockerBridge.setRule(getProfile(), key, level, 0, false)) {
++            Toast.makeText(
++                            getContext(),
++                            getString(R.string.script_blocker_add_site_invalid),
++                            Toast.LENGTH_LONG)
++                    .show();
++        }
++        refresh();
++    }
++
++    private void showSiteDialog(JSONObject site) {
++        String key = site.optString("key");
++        boolean temporary = site.optBoolean("temporary");
++        String[] items = {
++            getString(R.string.script_blocker_level_trusted),
++            getString(R.string.script_blocker_level_untrusted),
++            getString(R.string.script_blocker_level_custom),
++            getString(R.string.script_blocker_remove),
++        };
++        new AlertDialog.Builder(getContext())
++                .setTitle(displayKey(key))
++                .setItems(
++                        items,
++                        (dialog, which) -> {
++                            switch (which) {
++                                case 0:
++                                    ScriptBlockerBridge.setRule(
++                                            getProfile(),
++                                            key,
++                                            ScriptBlockerBridge.LEVEL_TRUSTED,
++                                            0,
++                                            temporary);
++                                    break;
++                                case 1:
++                                    ScriptBlockerBridge.setRule(
++                                            getProfile(),
++                                            key,
++                                            ScriptBlockerBridge.LEVEL_UNTRUSTED,
++                                            0,
++                                            temporary);
++                                    break;
++                                case 2:
++                                    editCustom(site);
++                                    return;
++                                default:
++                                    ScriptBlockerBridge.setRule(
++                                            getProfile(),
++                                            key,
++                                            ScriptBlockerBridge.LEVEL_DEFAULT,
++                                            0,
++                                            temporary);
++                                    break;
++                            }
++                            refresh();
++                        })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void editCustom(JSONObject site) {
++        String key = site.optString("key");
++        boolean temporary = site.optBoolean("temporary");
++        Capabilities.showDialog(
++                getContext(),
++                getString(R.string.script_blocker_custom_title, displayKey(key)),
++                site.optInt("capabilities"),
++                new String[0],
++                new boolean[0],
++                (capabilities, options) -> {
++                    ScriptBlockerBridge.setRule(
++                            getProfile(),
++                            key,
++                            ScriptBlockerBridge.LEVEL_CUSTOM,
++                            capabilities,
++                            temporary);
++                    refresh();
++                },
++                null);
++    }
++
++    @Override
++    public MonotonicObservableSupplier<String> getPageTitle() {
++        return mPageTitle;
++    }
++
++    @Override
++    public @AnimationType int getAnimationType() {
++        return AnimationType.PROPERTY;
++    }
++}
+diff --git a/chrome/browser/sechromium/android/script_blocker_bridge.cc b/chrome/browser/sechromium/android/script_blocker_bridge.cc
+new file mode 100644
+index 0000000..cd7bfd1
+--- /dev/null
++++ b/chrome/browser/sechromium/android/script_blocker_bridge.cc
+@@ -0,0 +1,374 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++// Must come after all headers that specialize FromJniType() / ToJniType().
++#include "chrome/browser/sechromium/android/jni_headers/ScriptBlockerBridge_jni.h"
++
++namespace script_blocker {
++
++namespace {
++
++// One row of the toolbar sheet: the origins of a page that share a
++// registrable domain.
++struct SiteRow {
++  std::string domain;
++  GURL url;
++  bool is_top = false;
++  CapabilitySet blocked = 0;
++  CapabilitySet allowed = 0;
++};
++
++struct PageState {
++  GURL top_url;
++  std::vector<SiteRow> rows;
++};
++
++void AddOrigin(PageState& state,
++               std::map<std::string, size_t>& index,
++               const GURL& url,
++               CapabilitySet blocked,
++               CapabilitySet allowed,
++               bool is_top) {
++  std::string domain = DomainKeyForUrl(url, /*secure_only=*/false);
++  if (domain.empty()) {
++    return;
++  }
++  auto [it, inserted] = index.try_emplace(domain, state.rows.size());
++  if (inserted) {
++    SiteRow row;
++    row.domain = domain;
++    row.url = url;
++    row.is_top = is_top;
++    state.rows.push_back(std::move(row));
++  }
++  SiteRow& row = state.rows[it->second];
++  row.blocked |= blocked;
++  row.allowed |= allowed;
++}
++
++PageState GetPageState(content::WebContents* web_contents,
++                       const ScriptBlockerService& service) {
++  PageState state;
++  std::map<std::string, size_t> index;
++  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
++  state.top_url = ScriptBlockerService::TopUrlForFrame(main_frame);
++  if (state.top_url.SchemeIsHTTPOrHTTPS()) {
++    // The top-level document itself: script is the capability that matters.
++    bool script = HasCapability(
++        service.GetCapabilities(state.top_url, state.top_url),
++        Capability::kScript);
++    CapabilitySet bit = CapabilityBit(Capability::kScript);
++    AddOrigin(state, index, state.top_url, script ? 0 : bit, script ? bit : 0,
++              /*is_top=*/true);
++  }
++  if (ScriptBlockerPageData* data = ScriptBlockerPageData::GetForPage(
++          web_contents->GetPrimaryPage())) {
++    for (const auto& [key, origin] : data->origins()) {
++      AddOrigin(state, index, origin.url, origin.blocked, origin.allowed,
++                /*is_top=*/false);
++    }
++  }
++  return state;
++}
++
++int CountBlocked(const PageState& state, const ScriptBlockerService& service) {
++  int count = 0;
++  for (const SiteRow& row : state.rows) {
++    // A site that was allowed since the page loaded is not counted.
++    if (row.blocked &
++        ~service.GetCapabilities(row.url, state.top_url)) {
++      ++count;
++    }
++  }
++  return count;
++}
++
++// The key under which the UI changes the rule of a row: the key of the rule
++// that decides now, or a new domain key.
++// A rule for a whole scheme ("https:") is not changed from a single row.
++std::string EditKey(const Evaluation& evaluation, const GURL& url) {
++  if (!evaluation.key.empty() && !evaluation.auto_trusted &&
++      !evaluation.key.ends_with(':')) {
++    return evaluation.key;
++  }
++  return DomainKeyForUrl(url, IsSecureScheme(url));
++}
++
++std::string ToJson(const base::DictValue& dict) {
++  return base::WriteJson(dict).value_or("{}");
++}
++
++ScriptBlockerService* ServiceFor(Profile* profile) {
++  return profile ? ScriptBlockerService::Get(profile) : nullptr;
++}
++
++ScriptBlockerService* ServiceFor(content::WebContents* web_contents) {
++  return web_contents
++             ? ScriptBlockerService::Get(web_contents->GetBrowserContext())
++             : nullptr;
++}
++
++void NotifyJava(content::WebContents* web_contents) {
++  JNIEnv* env = jni_zero::AttachCurrentThread();
++  Java_ScriptBlockerBridge_onPageStateChanged(env, web_contents);
++}
++
++}  // namespace
++
++}  // namespace script_blocker
++
++using script_blocker::Capability;
++using script_blocker::CapabilitySet;
++using script_blocker::Evaluation;
++using script_blocker::ImportMode;
++using script_blocker::ImportResult;
++using script_blocker::ScriptBlockerService;
++using script_blocker::TrustLevel;
++
++static void JNI_ScriptBlockerBridge_Init(JNIEnv* env) {
++  script_blocker::ScriptBlockerPageData::SetChangeCallback(
++      base::BindRepeating(&script_blocker::NotifyJava));
++}
++
++static jint JNI_ScriptBlockerBridge_GetBlockedCount(
++    JNIEnv* env,
++    content::WebContents* web_contents) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(web_contents);
++  if (!service || !service->policy().enforced) {
++    return 0;
++  }
++  return script_blocker::CountBlocked(
++      script_blocker::GetPageState(web_contents, *service), *service);
++}
++
++static std::string JNI_ScriptBlockerBridge_GetPageState(
++    JNIEnv* env,
++    content::WebContents* web_contents) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(web_contents);
++  if (!service) {
++    return "{}";
++  }
++  script_blocker::PageState state =
++      script_blocker::GetPageState(web_contents, *service);
++  const script_blocker::Policy& policy = service->policy();
++  std::string top_key;
++  if (state.top_url.SchemeIsHTTPOrHTTPS()) {
++    top_key = script_blocker::DomainKeyForUrl(
++        state.top_url, script_blocker::IsSecureScheme(state.top_url));
++  }
++
++  base::ListValue rows;
++  for (const script_blocker::SiteRow& row : state.rows) {
++    Evaluation evaluation = service->Evaluate(row.url, state.top_url);
++    std::string key = script_blocker::EditKey(evaluation, row.url);
++    rows.Append(
++        base::DictValue()
++            .Set("domain", row.domain)
++            .Set("url", row.url.spec())
++            .Set("key", key)
++            .Set("secureKey",
++                 key.starts_with(script_blocker::kSecureKeyPrefix))
++            .Set("canBeSecure", script_blocker::IsSecureScheme(row.url))
++            .Set("level", static_cast<int>(evaluation.level))
++            .Set("temporary", evaluation.temporary)
++            .Set("autoTrusted", evaluation.auto_trusted)
++            .Set("capabilities", static_cast<int>(evaluation.capabilities))
++            .Set("contextKey", evaluation.context_key)
++            .Set("blocked", static_cast<int>(row.blocked))
++            .Set("allowed", static_cast<int>(row.allowed))
++            .Set("isTop", row.is_top));
++  }
++  return script_blocker::ToJson(
++      base::DictValue()
++          .Set("enforced", policy.enforced)
++          .Set("topKey", top_key)
++          .Set("topDomain", script_blocker::DomainKeyForUrl(
++                                state.top_url, /*secure_only=*/false))
++          .Set("rows", std::move(rows)));
++}
++
++static void JNI_ScriptBlockerBridge_TrustPageTemporarily(
++    JNIEnv* env,
++    content::WebContents* web_contents) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(web_contents);
++  if (!service) {
++    return;
++  }
++  script_blocker::PageState state =
++      script_blocker::GetPageState(web_contents, *service);
++  for (const script_blocker::SiteRow& row : state.rows) {
++    Evaluation evaluation = service->Evaluate(row.url, state.top_url);
++    if (evaluation.level != TrustLevel::kDefault) {
++      continue;
++    }
++    service->SetRule(script_blocker::EditKey(evaluation, row.url),
++                     TrustLevel::kTrusted, 0, /*temporary=*/true);
++  }
++}
++
++static jboolean JNI_ScriptBlockerBridge_SetRule(JNIEnv* env,
++                                                Profile* profile,
++                                                std::string& key,
++                                                jint level,
++                                                jint capabilities,
++                                                jboolean temporary) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
++  std::optional<std::string> normalized =
++      script_blocker::NormalizeSiteKey(key);
++  if (!service || !normalized || level < 0 ||
++      level > static_cast<int>(TrustLevel::kCustom)) {
++    return false;
++  }
++  service->SetRule(*normalized, static_cast<TrustLevel>(level),
++                   static_cast<CapabilitySet>(capabilities), temporary);
++  return true;
++}
++
++static void JNI_ScriptBlockerBridge_SetContextualRule(JNIEnv* env,
++                                                      Profile* profile,
++                                                      std::string& key,
++                                                      std::string& context_key,
++                                                      jint capabilities,
++                                                      jboolean temporary) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
++  std::optional<std::string> normalized =
++      script_blocker::NormalizeSiteKey(key);
++  std::optional<std::string> normalized_context =
++      script_blocker::NormalizeSiteKey(context_key);
++  if (!service || !normalized || !normalized_context) {
++    return;
++  }
++  std::optional<CapabilitySet> value;
++  if (capabilities >= 0) {
++    value = static_cast<CapabilitySet>(capabilities);
++  }
++  service->SetContextualRule(*normalized, *normalized_context, value,
++                             temporary);
++}
++
++static void JNI_ScriptBlockerBridge_RevokeTemporary(JNIEnv* env,
++                                                    Profile* profile) {
++  if (ScriptBlockerService* service = script_blocker::ServiceFor(profile)) {
++    service->RevokeTemporary();
++  }
++}
++
++static std::string JNI_ScriptBlockerBridge_GetSettings(JNIEnv* env,
++                                                      Profile* profile) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
++  if (!service) {
++    return "{}";
++  }
++  const script_blocker::Policy& policy = service->policy();
++  base::ListValue sites;
++  auto add_sites = [&sites](const auto& rules, bool temporary) {
++    for (const auto& [key, rule] : rules) {
++      base::ListValue contexts;
++      for (const auto& [context_key, capabilities] : rule.contextual) {
++        contexts.Append(
++            base::DictValue()
++                .Set("key", context_key)
++                .Set("capabilities", static_cast<int>(capabilities)));
++      }
++      sites.Append(base::DictValue()
++                       .Set("key", key)
++                       .Set("level", static_cast<int>(rule.level))
++                       .Set("temporary", temporary)
++                       .Set("capabilities", static_cast<int>(rule.capabilities))
++                       .Set("contexts", std::move(contexts)));
++    }
++  };
++  add_sites(policy.sites, /*temporary=*/false);
++  add_sites(policy.temporary_sites, /*temporary=*/true);
++  return script_blocker::ToJson(
++      base::DictValue()
++          .Set("enforced", policy.enforced)
++          .Set("autoAllowTop", policy.auto_allow_top)
++          .Set("defaultCapabilities",
++               static_cast<int>(policy.default_capabilities))
++          .Set("trustedCapabilities",
++               static_cast<int>(policy.trusted_capabilities))
++          .Set("untrustedCapabilities",
++               static_cast<int>(policy.untrusted_capabilities))
++          .Set("sites", std::move(sites)));
++}
++
++static void JNI_ScriptBlockerBridge_SetPresetCapabilities(JNIEnv* env,
++                                                          Profile* profile,
++                                                          jint level,
++                                                          jint capabilities) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
++  if (!service || level < 0 || level > static_cast<int>(TrustLevel::kCustom)) {
++    return;
++  }
++  service->SetPresetCapabilities(static_cast<TrustLevel>(level),
++                                 static_cast<CapabilitySet>(capabilities));
++}
++
++static jboolean JNI_ScriptBlockerBridge_IsEnforced(JNIEnv* env,
++                                                   Profile* profile) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
++  return !service || service->policy().enforced;
++}
++
++static void JNI_ScriptBlockerBridge_SetEnforced(JNIEnv* env,
++                                                Profile* profile,
++                                                jboolean enforced) {
++  if (ScriptBlockerService* service = script_blocker::ServiceFor(profile)) {
++    service->SetEnforced(enforced);
++  }
++}
++
++static void JNI_ScriptBlockerBridge_SetAutoAllowTop(JNIEnv* env,
++                                                    Profile* profile,
++                                                    jboolean auto_allow_top) {
++  if (ScriptBlockerService* service = script_blocker::ServiceFor(profile)) {
++    service->SetAutoAllowTop(auto_allow_top);
++  }
++}
++
++static std::string JNI_ScriptBlockerBridge_ImportSettings(JNIEnv* env,
++                                                         Profile* profile,
++                                                         std::string& text,
++                                                         jboolean replace) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
++  if (!service) {
++    return "{\"success\":false}";
++  }
++  ImportResult result = service->Import(
++      text, replace ? ImportMode::kReplace : ImportMode::kMerge);
++  return script_blocker::ToJson(
++      base::DictValue()
++          .Set("success", result.success)
++          .Set("trusted", static_cast<int>(result.trusted))
++          .Set("untrusted", static_cast<int>(result.untrusted))
++          .Set("custom", static_cast<int>(result.custom))
++          .Set("temporary", static_cast<int>(result.temporary))
++          .Set("skipped", static_cast<int>(result.skipped)));
++}
++
++static std::string JNI_ScriptBlockerBridge_ExportSettings(JNIEnv* env,
++                                                         Profile* profile) {
++  ScriptBlockerService* service = script_blocker::ServiceFor(profile);
++  return service ? service->Export() : std::string();
++}
++
++DEFINE_JNI(ScriptBlockerBridge)

@@ -7,8 +7,8 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 | Strikte TLS-Richtlinie | `tls/01…03` | `chrome://flags/#sechromium-strict-tls` (Standard: an) |
 | Werbe- und Trackerblocker | `adblock/01…04` | `chrome://flags/#sechromium-adblock` (Standard: an); pro Seite: Website-Einstellungen › Werbung |
 | Branding, Seiteninfo (TLS + Post-Quanten) | `android/01…02` | – |
-| Script-Blocker: JavaScript standardmäßig blockiert | `privacy/01` | Seiteninfo › Berechtigungen › JavaScript bzw. Website-Einstellungen |
 | Anti-Fingerprinting (pro Seite randomisiert) | `privacy/02…08` | `chrome://flags/#fingerprinting-*`, `#reduced-system-info`, `#spoof-webgl-info` |
+| Script-Blocker: Vertrauensstufen und Fähigkeiten pro Site | `script-blocker/01…03` | Toolbar-Button; Einstellungen › Script-Blocker |
 
 ## Strikte TLS-Richtlinie
 
@@ -80,11 +80,49 @@ ungoogled-chromium passt seine Patches nur für Desktop an. `patches/sechromium/
 - `domain_substitution.list` erfasst keine Android-spezifischen Dateien. Dort bleiben Google-Domains im Quelltext.
 - Der Ruleset-Konverter wird aus dem Android-Out-Verzeichnis für den Host gebaut. Schlägt das fehl, baut man ihn in einem eigenen Linux-Out-Verzeichnis und übergibt ihn mit `--converter`.
 
-## Script-Blocker: JavaScript standardmäßig blockiert
+## Script-Blocker
 
-- `JAVASCRIPT` hat den Standardwert BLOCK. Die Freigabe erfolgt pro Seite: Seiteninfo › „JavaScript blockiert“ (3 Taps und ein manueller Reload) oder Website-Einstellungen › JavaScript. Interne Seiten (chrome://, NTP) sind ausgenommen.
-- Warnseiten und Fehlerseiten (`chrome-error://`) führen ihr JavaScript immer aus. Die Strict-TLS-Warnseite funktioniert deshalb auch ohne Freigabe.
-- Folge: Viele Seiten funktionieren erst nach der Freigabe. Ausnahmen gelten pro Seite und dauerhaft.
+Eigenständige Implementierung, kompatibel mit dem JSON-Einstellungsformat von NoScript. Es wird kein Code aus NoScript verwendet.
+
+### Regeln
+
+- **Stufen pro Site:** DEFAULT, TRUSTED, UNTRUSTED und CUSTOM (eigene Fähigkeiten). Jede Regel kann **temporär** sein: Sie gilt nur bis zum Ende der Browsersitzung oder bis „Temporäre Freigaben widerrufen“.
+- **Schlüssel:** `§:example.com` (Domain mit Subdomains, nur HTTPS/WSS), `example.com` (Domain, jedes Schema), `https://a.example` (genau dieser Origin), URL-Präfixe und ganze Schemata. Die spezifischste Regel gewinnt.
+- **Kontextregeln:** Eine CUSTOM-Regel kann für bestimmte Top-Level-Seiten andere Fähigkeiten haben („nur beim Besuch von …“).
+- **Fähigkeiten:** `script`, `object`, `media`, `frame`, `font`, `wasm`, `webgl`, `fetch`, `ping`, `noscript`, `lazy_load`, `unchecked_css`, `lan`, `other`.
+- **Voreinstellungen:** DEFAULT erlaubt `frame`, `fetch`, `noscript` und `other`. TRUSTED erlaubt alles, UNTRUSTED nichts. Alle drei sind in den Einstellungen änderbar.
+- **Optional:** Top-Level-Seiten automatisch temporär vertrauen.
+- **Speicher:** Dauerhafte Regeln liegen in der Profil-Einstellung `sechromium.script_blocker.policy`, temporäre nur im Speicher. Inkognito sieht die dauerhaften Regeln, seine temporären Freigaben bleiben aber in der Inkognito-Sitzung.
+
+### Durchsetzung
+
+| Fähigkeit | Ort |
+|---|---|
+| `script` (Dokument) | `RendererContentSettings::allow_script` beim Commit |
+| `webgl`, `wasm`, `lazy_load`, `noscript` | neue Felder in `RendererContentSettings`, geprüft in Blink (Canvas-Kontext, V8-Wasm-Callback, Lazy-Load-Helfer, `<noscript>`) |
+| `script` (Skripte, Worker), `object`, `media`, `frame`, `font`, `fetch`, `ping`, `other` | URL-Loader-Factory-Proxy vor dem Netz, auch für Weiterleitungen. Blockiert mit `ERR_BLOCKED_BY_CLIENT` |
+| `fetch` für WebSocket und WebTransport | `ChromeContentBrowserClient::CreateWebSocket` bzw. `WillCreateWebTransport` |
+| Service und Shared Worker | `AllowServiceWorker`, `AllowSharedWorker` |
+| `lan` | `ShouldOverrideLocalNetworkAccessRequestPolicy` |
+
+- Fehlerseiten, Warnseiten und interne Seiten (`chrome://` u. a.) sind ausgenommen. Die Strict-TLS-Warnseite funktioniert deshalb auch für blockierte Sites.
+- Die frühere Standardsperre von `JAVASCRIPT` in den Website-Einstellungen (`privacy/01`) entfällt. Der Script-Blocker ersetzt sie.
+
+### Bedienung
+
+- **Toolbar-Button** (adaptiver Platz): Das Symbol zeigt mit einem Zähler, wie viele Anfragen auf der Seite blockiert wurden. Ein Tipp öffnet ein Bottom Sheet mit allen Sites der Seite. Pro Site wählt man Standard, Temporär vertrauen, Vertrauen, Nicht vertrauen oder Benutzerdefiniert. Dazu kommen „Seite temporär vertrauen“ und „Temporäre Freigaben widerrufen“. Beim Schließen wird bei Änderungen neu geladen.
+- **Einstellungen › Script-Blocker:** Ein-/Ausschalter, Voreinstellungen, Liste der Regeln, Import und Export.
+- **Import:** NoScript-JSON (`policy` mit `sites`, `DEFAULT`, `TRUSTED`, `UNTRUSTED`, Kontextregeln, temporären Einträgen) und reine Site-Listen (`[UNTRUSTED]` als Abschnittsmarke). Wahlweise zusammenführen oder ersetzen. `xssUserChoices` wird übernommen und gespeichert.
+- **Export:** JSON im selben Format, wieder importierbar.
+
+### Bekannte Grenzen
+
+- Kein XSS-Filter. `xssUserChoices` wird nur gespeichert.
+- `unchecked_css` wird gespeichert, aber nicht durchgesetzt.
+- Nicht erfasst: WebGL in `OffscreenCanvas`, WebGPU und WebAssembly in Workern.
+- Ohne `lan` gilt Chromiums Berechtigung für lokale Netzwerke. Wo Chromium nur warnen würde, wird blockiert. Eine harte Sperre ohne Rückfrage gibt es nicht.
+- Abgefangene WebSockets verlieren die DevTools-Zusatzheader.
+- Leere Anfangsdokumente (`about:blank` vor dem ersten Commit) laufen mit Standard-Einstellungen.
 
 ## Anti-Fingerprinting
 

@@ -1,0 +1,155 @@
+# Sechromium Script Blocker: renderer-side capabilities.
+# Adds per-document switches for WebGL, WebAssembly, lazy loading and
+# <noscript> rendering to blink::mojom::RendererContentSettings. The browser
+# fills them from the Script Blocker policy at commit time; the renderer
+# checks them where a context, module or element would be created.
+
+diff --git a/third_party/blink/common/navigation/navigation_params.cc b/third_party/blink/common/navigation/navigation_params.cc
+index ee55251..d6444de 100644
+--- a/third_party/blink/common/navigation/navigation_params.cc
++++ b/third_party/blink/common/navigation/navigation_params.cc
+@@ -43,7 +43,9 @@ mojom::RendererContentSettingsPtr CreateDefaultRendererContentSettings() {
+   //   allow_image is not supported on Android), then these defaults are used.
+   return mojom::RendererContentSettings::New(
+       /*allow_script=*/true, /*allow_image=*/true, /*allow_popup=*/false,
+-      /*allow_mixed_content=*/false, /*allow_controlled_frame=*/false);
++      /*allow_mixed_content=*/false, /*allow_controlled_frame=*/false,
++      /*allow_webgl=*/true, /*allow_wasm=*/true, /*allow_lazy_load=*/true,
++      /*allow_noscript_element=*/true);
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom b/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom
+index 5a40e83..bb20235 100644
+--- a/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom
++++ b/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom
+@@ -12,4 +12,10 @@ struct RendererContentSettings {
+   bool allow_popup;
+   bool allow_mixed_content;
+   bool allow_controlled_frame;
++  // Sechromium Script Blocker: per-document capabilities. All are true unless
++  // the Script Blocker restricts the document.
++  bool allow_webgl = true;
++  bool allow_wasm = true;
++  bool allow_lazy_load = true;
++  bool allow_noscript_element = true;
+ };
+diff --git a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+index 36afb99..4d398cf 100644
+--- a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
++++ b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+@@ -74,6 +74,7 @@
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/inspector/console_message.h"
+ #include "third_party/blink/renderer/core/inspector/inspector_trace_events.h"
+ #include "third_party/blink/renderer/core/inspector/main_thread_debugger.h"
+@@ -594,6 +595,16 @@ bool V8Initializer::WasmCodeGenerationCheckCallback(
+     return false;
+   }
+ 
++  // Sechromium Script Blocker: WebAssembly needs the "wasm" capability of the
++  // document.
++  if (auto* window = DynamicTo<LocalDOMWindow>(execution_context)) {
++    LocalFrame* frame = window->GetFrame();
++    if (frame && frame->Loader().GetDocumentLoader() &&
++        !frame->GetContentSettings()->allow_wasm) {
++      return false;
++    }
++  }
++
+   // Set a crash key so we know if a crash report could have been caused by
+   // Wasm.
+   [[maybe_unused]] static bool crash_key_set = [] {
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+index 66b60f2..3b95d50 100644
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -650,14 +650,27 @@ Settings* HTMLCanvasElement::GetSettings() const {
+   return nullptr;
+ }
+ 
++// Sechromium Script Blocker: WebGL needs the "webgl" capability of the
++// document.
++static bool IsWebGLAllowedForDocument(const HTMLCanvasElement& canvas) {
++  auto* window = DynamicTo<LocalDOMWindow>(canvas.GetExecutionContext());
++  LocalFrame* frame = window ? window->GetFrame() : nullptr;
++  if (!frame || !frame->Loader().GetDocumentLoader()) {
++    return true;
++  }
++  return frame->GetContentSettings()->allow_webgl;
++}
++
+ bool HTMLCanvasElement::IsWebGL1Enabled() const {
+   Settings* settings = GetSettings();
+-  return settings && settings->GetWebGL1Enabled();
++  return settings && settings->GetWebGL1Enabled() &&
++         IsWebGLAllowedForDocument(*this);
+ }
+ 
+ bool HTMLCanvasElement::IsWebGL2Enabled() const {
+   Settings* settings = GetSettings();
+-  return settings && settings->GetWebGL2Enabled();
++  return settings && settings->GetWebGL2Enabled() &&
++         IsWebGLAllowedForDocument(*this);
+ }
+ 
+ bool HTMLCanvasElement::IsWebGLBlocked() const {
+diff --git a/third_party/blink/renderer/core/html/html_frame_owner_element.cc b/third_party/blink/renderer/core/html/html_frame_owner_element.cc
+index e50e1e8..08a80cc 100644
+--- a/third_party/blink/renderer/core/html/html_frame_owner_element.cc
++++ b/third_party/blink/renderer/core/html/html_frame_owner_element.cc
+@@ -119,6 +119,16 @@ bool IsFrameLazyLoadable(ExecutionContext* context,
+   if (!context->CanExecuteScripts(kNotAboutToExecuteScript))
+     return false;
+ 
++  // Sechromium Script Blocker: lazy loading needs the "lazy_load" capability
++  // of the document, as it reveals how far the page was scrolled.
++  if (auto* window = DynamicTo<LocalDOMWindow>(context)) {
++    LocalFrame* frame = window->GetFrame();
++    if (frame && frame->Loader().GetDocumentLoader() &&
++        !frame->GetContentSettings()->allow_lazy_load) {
++      return false;
++    }
++  }
++
+   if (is_loading_attr_lazy)
+     return true;
+ 
+diff --git a/third_party/blink/renderer/core/html/html_no_script_element.cc b/third_party/blink/renderer/core/html/html_no_script_element.cc
+index a1ef05d..ecdd00c 100644
+--- a/third_party/blink/renderer/core/html/html_no_script_element.cc
++++ b/third_party/blink/renderer/core/html/html_no_script_element.cc
+@@ -44,6 +44,13 @@ bool HTMLNoScriptElement::LayoutObjectIsNeeded(
+     const DisplayStyle& style) const {
+   if (GetExecutionContext()->CanExecuteScripts(kNotAboutToExecuteScript))
+     return false;
++  // Sechromium Script Blocker: <noscript> content is shown only with the
++  // "noscript" capability of the document.
++  LocalFrame* frame = GetDocument().GetFrame();
++  if (frame && frame->Loader().GetDocumentLoader() &&
++      !frame->GetContentSettings()->allow_noscript_element) {
++    return false;
++  }
+   return Element::LayoutObjectIsNeeded(style);
+ }
+ 
+diff --git a/third_party/blink/renderer/core/loader/lazy_image_helper.cc b/third_party/blink/renderer/core/loader/lazy_image_helper.cc
+index 3a8f684..ea03714 100644
+--- a/third_party/blink/renderer/core/loader/lazy_image_helper.cc
++++ b/third_party/blink/renderer/core/loader/lazy_image_helper.cc
+@@ -59,6 +59,12 @@ bool LazyImageHelper::ShouldDeferImageLoad(LocalFrame& frame,
+   if (!frame.DomWindow()->CanExecuteScripts(kNotAboutToExecuteScript)) {
+     return false;
+   }
++  // Sechromium Script Blocker: lazy loading needs the "lazy_load" capability
++  // of the document, as it reveals how far the page was scrolled.
++  if (frame.Loader().GetDocumentLoader() &&
++      !frame.GetContentSettings()->allow_lazy_load) {
++    return false;
++  }
+ 
+   LoadingAttributeValue loading_attr = GetLoadingAttributeValue(
+       html_image->FastGetAttribute(html_names::kLoadingAttr));

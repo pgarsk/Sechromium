@@ -10,7 +10,6 @@ sechromium/adblock/03-site-settings-ads-banner.patch
 sechromium/adblock/04-adblock-flag.patch
 sechromium/android/01-branding.patch
 sechromium/android/02-page-info-tls-details.patch
-sechromium/privacy/01-script-blocker-default-block.patch
 sechromium/privacy/02-fingerprinting-defaults.patch
 sechromium/privacy/03-fingerprinting-session-key.patch
 sechromium/privacy/04-canvas-seeded-noise.patch
@@ -18,3 +17,6 @@ sechromium/privacy/05-webgl-readpixels-noise.patch
 sechromium/privacy/06-audio-noise.patch
 sechromium/privacy/07-hardware-concurrency-noise.patch
 sechromium/privacy/08-fingerprinting-flags.patch
+sechromium/script-blocker/01-renderer-capabilities.patch
+sechromium/script-blocker/02-browser.patch
+sechromium/script-blocker/03-android-ui.patch

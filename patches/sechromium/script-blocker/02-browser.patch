@@ -1,0 +1,2871 @@
+# Sechromium Script Blocker: policy, enforcement and storage.
+# Per-site trust levels (DEFAULT, TRUSTED, UNTRUSTED, CUSTOM) with
+# capabilities, temporary and contextual rules, JSON import/export and
+# local-network protection. Enforced through a URL loader factory proxy
+# (subresources, frames, workers), WebSocket/WebTransport hooks, worker
+# checks, the local network access policy override and the renderer
+# content settings of committed documents.
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 570de6f..e3f9bb1 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -2511,6 +2511,7 @@ source_set("browser") {
+     "//chrome/browser/search_engine_choice:impl",
+     "//chrome/browser/search_engines",
+     "//chrome/browser/search_provider_logos",
++    "//chrome/browser/sechromium/script_blocker",
+     "//chrome/browser/segmentation_platform",
+     "//chrome/browser/segmentation_platform:impl",
+     "//chrome/browser/send_tab_to_self",
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index f165665..41d8758 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -177,6 +177,8 @@
+ #include "chrome/browser/renderer_preferences_util.h"
+ #include "chrome/browser/safe_browsing/url_checker_delegate_impl.h"
+ #include "chrome/browser/search/search.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_hooks.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h"
+ #include "chrome/browser/sensor/chrome_sensor_delegate.h"
+ #include "chrome/browser/serial/chrome_serial_delegate.h"
+ #include "chrome/browser/service_worker/service_worker_prewarm.h"
+@@ -3431,6 +3433,14 @@ ChromeContentBrowserClient::AllowServiceWorker(
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+   GURL first_party_url = top_frame_origin ? top_frame_origin->GetURL() : GURL();
+ 
++  // Sechromium: a service worker runs script of its own site, which needs
++  // the "script" capability of the Script Blocker.
++  if (!script_blocker::AllowWorker(context, script_url, top_frame_origin)) {
++    return content::AllowServiceWorkerResult::FromPolicy(
++        /*javascript_blocked_by_policy=*/true,
++        /*cookies_blocked_by_policy=*/false);
++  }
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   // Check if this is an extension-related service worker, and, if so, if it's
+   // allowed (this can return false if, e.g., the extension is disabled).
+@@ -3497,6 +3507,12 @@ bool ChromeContentBrowserClient::AllowSharedWorker(
+     int render_frame_id) {
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+ 
++  // Sechromium: a shared worker runs script of its own site, which needs the
++  // "script" capability of the Script Blocker.
++  if (!script_blocker::AllowWorker(context, worker_url, top_frame_origin)) {
++    return false;
++  }
++
+   // Check if cookies are allowed.
+   scoped_refptr<content_settings::CookieSettings> cookie_settings =
+       CookieSettingsFactory::GetForProfile(
+@@ -6933,6 +6949,11 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+     network::mojom::URLLoaderFactoryOverridePtr* factory_override,
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+     bool is_for_network_service) {
++  // Sechromium: the Script Blocker checks every request of documents,
++  // workers and navigations against the capabilities of its target site.
++  script_blocker::ScriptBlockerURLLoaderFactory::MaybeProxy(
++      browser_context, frame, type, isolation_info, factory_builder);
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   auto* web_request_api =
+       extensions::BrowserContextKeyedAPIFactory<extensions::WebRequestAPI>::Get(
+@@ -7120,7 +7141,8 @@ bool ChromeContentBrowserClient::WillInterceptWebSocket(
+     return web_request_api->MayHaveProxiesForFrame(frame);
+   }
+ #else
+-  return false;
++  // Sechromium: WebSockets need the "fetch" capability of the server.
++  return script_blocker::ShouldInterceptWebSocket(frame);
+ #endif
+ }
+ 
+@@ -7159,6 +7181,10 @@ void ChromeContentBrowserClient::CreateWebSocket(
+   web_request_api->ProxyWebSocket(
+       frame, std::move(factory), url, site_for_cookies, user_agent,
+       std::move(handshake_client), std::move(options.header_client));
++#else
++  script_blocker::CreateWebSocket(frame, std::move(factory), url, user_agent,
++                                  std::move(handshake_client),
++                                  std::move(options));
+ #endif
+ }
+ 
+@@ -7195,6 +7221,13 @@ void ChromeContentBrowserClient::WillCreateWebTransport(
+       *render_process_host, frame_routing_id, url, initiator_origin,
+       std::move(handshake_client), std::move(callback));
+ #else
++  // Sechromium: WebTransport sessions need the "fetch" capability of the
++  // server.
++  if (script_blocker::MaybeBlockWebTransport(process_id, frame_routing_id, url,
++                                             initiator_origin,
++                                             handshake_client, callback)) {
++    return;
++  }
+   std::move(callback).Run(std::move(handshake_client), std::nullopt);
+ #endif
+ }
+@@ -8462,6 +8495,15 @@ ChromeContentBrowserClient::ShouldOverrideLocalNetworkAccessRequestPolicy(
+   }
+ #endif
+ 
++  // Sechromium: sites with the "lan" capability of the Script Blocker reach
++  // the local network without a prompt; all others need the permission.
++  if (std::optional<content::ContentBrowserClient::
++                        LocalNetworkAccessRequestPolicyOverride>
++          script_blocker_override = script_blocker::LocalNetworkAccessOverride(
++              browser_context, origin)) {
++    return *script_blocker_override;
++  }
++
+   Profile* profile = Profile::FromBrowserContext(browser_context);
+ 
+   // The opt-out preference below is only registered for profiles that support
+diff --git a/chrome/browser/content_settings/BUILD.gn b/chrome/browser/content_settings/BUILD.gn
+index 884ad2f..91e9568 100644
+--- a/chrome/browser/content_settings/BUILD.gn
++++ b/chrome/browser/content_settings/BUILD.gn
+@@ -84,6 +84,7 @@ source_set("impl") {
+     "//chrome/browser/profiles",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/search_engines",
++    "//chrome/browser/sechromium/script_blocker",
+     "//chrome/browser/site_protection",
+     "//chrome/browser/site_protection:utils",
+     "//chrome/browser/ui/tabs:utils",
+diff --git a/chrome/browser/content_settings/page_specific_content_settings_delegate.cc b/chrome/browser/content_settings/page_specific_content_settings_delegate.cc
+index d02ab96..32913c2 100644
+--- a/chrome/browser/content_settings/page_specific_content_settings_delegate.cc
++++ b/chrome/browser/content_settings/page_specific_content_settings_delegate.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/permissions/system/system_permission_settings.h"
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_hooks.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/renderer_configuration.mojom.h"
+ #include "components/content_settings/browser/page_specific_content_settings.h"
+@@ -327,6 +328,13 @@ bool PageSpecificContentSettingsDelegate::IsBlockedOnSystemLevel(
+   return system_permission_settings::IsDenied(type);
+ }
+ 
++void PageSpecificContentSettingsDelegate::UpdateRendererContentSettings(
++    content::NavigationHandle* navigation_handle,
++    blink::mojom::RendererContentSettings& settings) {
++  // Sechromium: the Script Blocker decides the per-document capabilities.
++  script_blocker::UpdateRendererContentSettings(navigation_handle, settings);
++}
++
+ bool PageSpecificContentSettingsDelegate::IsFrameAllowlistedForJavaScript(
+     content::RenderFrameHost* render_frame_host) {
+ #if BUILDFLAG(ENABLE_PDF)
+diff --git a/chrome/browser/content_settings/page_specific_content_settings_delegate.h b/chrome/browser/content_settings/page_specific_content_settings_delegate.h
+index 5e96fc4..2d09bc1 100644
+--- a/chrome/browser/content_settings/page_specific_content_settings_delegate.h
++++ b/chrome/browser/content_settings/page_specific_content_settings_delegate.h
+@@ -93,6 +93,9 @@ class PageSpecificContentSettingsDelegate
+   bool IsBlockedOnSystemLevel(ContentSettingsType type) override;
+   bool IsFrameAllowlistedForJavaScript(
+       content::RenderFrameHost* render_frame_host) override;
++  void UpdateRendererContentSettings(
++      content::NavigationHandle* navigation_handle,
++      blink::mojom::RendererContentSettings& settings) override;
+   bool IsPiPWindow(content::WebContents* web_contents) override;
+ 
+   // content::WebContentsObserver:
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index df16f69..00a4d09 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -79,6 +79,7 @@
+ #include "chrome/browser/rlz/chrome_rlz_tracker_delegate.h"
+ #include "chrome/browser/search/background/ntp_custom_background_service.h"
+ #include "chrome/browser/search/search.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
+ #include "chrome/browser/serial/serial_policy_allowed_ports.h"
+ #include "chrome/browser/sharing_hub/sharing_hub_features.h"
+ #include "chrome/browser/signin/chrome_signin_client.h"
+@@ -2170,6 +2171,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   segmentation_platform::DeviceSwitcherResultDispatcher::RegisterProfilePrefs(
+       registry);
+   SearchPreloadService::RegisterProfilePrefs(registry);
++  script_blocker::ScriptBlockerService::RegisterProfilePrefs(registry);
+   SessionStartupPref::RegisterProfilePrefs(registry);
+   SharingSyncPreference::RegisterProfilePrefs(registry);
+ #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index c7f3bba..5c812e6 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -225,6 +225,7 @@
+ #include "chrome/browser/search_engines/template_url_prepopulate_data_resolver_factory.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/search_provider_logos/logo_service_factory.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service_factory.h"
+ #include "chrome/browser/segmentation_platform/segmentation_platform_service_factory.h"
+ #include "chrome/browser/send_tab_to_self/send_tab_to_self_client_service_factory.h"
+ #include "chrome/browser/serial/serial_chooser_context_factory.h"
+@@ -1426,6 +1427,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+     SearchEnginePreconnectorKeyedServiceFactory::GetInstance();
+   }
+   SearchPreloadServiceFactory::GetInstance();
++  script_blocker::ScriptBlockerServiceFactory::GetInstance();
+   segmentation_platform::SegmentationPlatformServiceFactory::GetInstance();
+   send_tab_to_self::SendTabToSelfClientServiceFactory::GetInstance();
+   SerialChooserContextFactory::GetInstance();
+diff --git a/chrome/browser/sechromium/script_blocker/BUILD.gn b/chrome/browser/sechromium/script_blocker/BUILD.gn
+new file mode 100644
+index 0000000..9a70195
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/BUILD.gn
+@@ -0,0 +1,44 @@
++# Copyright 2026 The Sechromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# The Script Blocker: per-site capability policy, its storage and the hooks
++# that enforce it in the browser process.
++source_set("script_blocker") {
++  sources = [
++    "capability.cc",
++    "capability.h",
++    "policy.cc",
++    "policy.h",
++    "policy_io.cc",
++    "policy_io.h",
++    "script_blocker_hooks.cc",
++    "script_blocker_hooks.h",
++    "script_blocker_page_data.cc",
++    "script_blocker_page_data.h",
++    "script_blocker_service.cc",
++    "script_blocker_service.h",
++    "script_blocker_service_factory.cc",
++    "script_blocker_service_factory.h",
++    "script_blocker_url_loader_factory.cc",
++    "script_blocker_url_loader_factory.h",
++  ]
++
++  public_deps = [
++    "//base",
++    "//components/keyed_service/core",
++    "//content/public/browser",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++    "//url",
++  ]
++
++  deps = [
++    "//chrome/browser/profiles:profile",
++    "//components/pref_registry",
++    "//components/prefs",
++    "//mojo/public/cpp/bindings",
++    "//net",
++    "//third_party/blink/public/common",
++  ]
++}
+diff --git a/chrome/browser/sechromium/script_blocker/capability.cc b/chrome/browser/sechromium/script_blocker/capability.cc
+new file mode 100644
+index 0000000..c708840
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/capability.cc
+@@ -0,0 +1,69 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/capability.h"
++
++#include "base/no_destructor.h"
++
++namespace script_blocker {
++
++namespace {
++
++struct CapabilityEntry {
++  Capability capability;
++  std::string_view name;
++};
++
++constexpr CapabilityEntry kCapabilities[] = {
++    {Capability::kScript, "script"},
++    {Capability::kObject, "object"},
++    {Capability::kMedia, "media"},
++    {Capability::kFrame, "frame"},
++    {Capability::kFont, "font"},
++    {Capability::kWasm, "wasm"},
++    {Capability::kWebgl, "webgl"},
++    {Capability::kFetch, "fetch"},
++    {Capability::kPing, "ping"},
++    {Capability::kNoscript, "noscript"},
++    {Capability::kLazyLoad, "lazy_load"},
++    {Capability::kUncheckedCss, "unchecked_css"},
++    {Capability::kLan, "lan"},
++    {Capability::kOther, "other"},
++};
++
++static_assert(std::size(kCapabilities) ==
++              static_cast<size_t>(Capability::kMaxValue) + 1);
++
++}  // namespace
++
++std::string_view CapabilityName(Capability capability) {
++  for (const auto& entry : kCapabilities) {
++    if (entry.capability == capability) {
++      return entry.name;
++    }
++  }
++  return std::string_view();
++}
++
++std::optional<Capability> CapabilityFromName(std::string_view name) {
++  for (const auto& entry : kCapabilities) {
++    if (entry.name == name) {
++      return entry.capability;
++    }
++  }
++  return std::nullopt;
++}
++
++const std::vector<Capability>& AllCapabilities() {
++  static const base::NoDestructor<std::vector<Capability>> all([] {
++    std::vector<Capability> result;
++    for (const auto& entry : kCapabilities) {
++      result.push_back(entry.capability);
++    }
++    return result;
++  }());
++  return *all;
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/capability.h b/chrome/browser/sechromium/script_blocker/capability.h
+new file mode 100644
+index 0000000..0eec245
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/capability.h
+@@ -0,0 +1,67 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
++
++#include <cstdint>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++namespace script_blocker {
++
++// What a site may do. The numeric values are bit positions in a
++// CapabilitySet and are shared with the Java UI (ScriptBlockerBridge.java);
++// do not reorder.
++enum class Capability : uint8_t {
++  kScript = 0,         // Run JavaScript (documents) / load scripts and workers.
++  kObject = 1,         // <object> and <embed>.
++  kMedia = 2,          // <audio>, <video> and text tracks.
++  kFrame = 3,          // Be loaded into a subframe.
++  kFont = 4,           // Remote web fonts.
++  kWasm = 5,           // WebAssembly in the site's documents.
++  kWebgl = 6,          // WebGL in the site's documents.
++  kFetch = 7,          // Be the target of fetch/XHR/EventSource/WebSocket.
++  kPing = 8,           // Be the target of beacons, pings and reports.
++  kNoscript = 9,       // Render <noscript> elements when script is blocked.
++  kLazyLoad = 10,      // Keep lazy loading in documents without script.
++  kUncheckedCss = 11,  // Stored for compatibility; not enforced.
++  kLan = 12,           // Let the site's documents reach the local network.
++  kOther = 13,         // Any other checked request type.
++  kMaxValue = kOther,
++};
++
++using CapabilitySet = uint32_t;
++
++inline constexpr CapabilitySet CapabilityBit(Capability capability) {
++  return CapabilitySet{1} << static_cast<uint8_t>(capability);
++}
++
++inline constexpr bool HasCapability(CapabilitySet set, Capability capability) {
++  return (set & CapabilityBit(capability)) != 0;
++}
++
++inline constexpr CapabilitySet kAllCapabilities =
++    (CapabilitySet{1} << (static_cast<uint8_t>(Capability::kMaxValue) + 1)) -
++    1;
++
++// Factory presets. DEFAULT allows what a typical page needs to render
++// without script; TRUSTED allows everything; UNTRUSTED allows nothing.
++inline constexpr CapabilitySet kFactoryDefaultCapabilities =
++    CapabilityBit(Capability::kFrame) | CapabilityBit(Capability::kFetch) |
++    CapabilityBit(Capability::kNoscript) | CapabilityBit(Capability::kOther);
++inline constexpr CapabilitySet kFactoryTrustedCapabilities = kAllCapabilities;
++inline constexpr CapabilitySet kFactoryUntrustedCapabilities = 0;
++
++// The name used in the policy file format, e.g. "lazy_load".
++std::string_view CapabilityName(Capability capability);
++std::optional<Capability> CapabilityFromName(std::string_view name);
++
++// All capabilities in file-format order.
++const std::vector<Capability>& AllCapabilities();
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
+diff --git a/chrome/browser/sechromium/script_blocker/policy.cc b/chrome/browser/sechromium/script_blocker/policy.cc
+new file mode 100644
+index 0000000..f0598e2
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/policy.cc
+@@ -0,0 +1,412 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/policy.h"
++
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "url/origin.h"
++#include "url/url_constants.h"
++
++namespace script_blocker {
++
++namespace {
++
++using net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES;
++
++bool IsNetworkScheme(std::string_view scheme) {
++  return scheme == url::kHttpScheme || scheme == url::kHttpsScheme ||
++         scheme == url::kWsScheme || scheme == url::kWssScheme;
++}
++
++bool IsSchemeKey(std::string_view key) {
++  if (key.size() < 2 || key.back() != ':' || !base::IsAsciiLower(key[0])) {
++    return false;
++  }
++  for (char c : key.substr(0, key.size() - 1)) {
++    if (!base::IsAsciiLower(c) && !base::IsAsciiDigit(c) && c != '+' &&
++        c != '-' && c != '.') {
++      return false;
++    }
++  }
++  return true;
++}
++
++base::ListValue CapabilityList(CapabilitySet set) {
++  base::ListValue list;
++  for (Capability capability : AllCapabilities()) {
++    if (HasCapability(set, capability)) {
++      list.Append(CapabilityName(capability));
++    }
++  }
++  return list;
++}
++
++base::DictValue PresetDict(CapabilitySet set) {
++  return base::DictValue()
++      .Set("capabilities", CapabilityList(set))
++      .Set("temp", false);
++}
++
++// The longest URL-prefix key in |sites| that matches |url|. Prefix keys
++// start with the serialized origin of the URLs they match, so only that
++// range of the (sorted) map is searched.
++const std::string* FindPrefixKey(const std::map<std::string, SiteRule>& sites,
++                                 const GURL& url,
++                                 std::string_view origin) {
++  const std::string& spec = url.spec();
++  const std::string* best = nullptr;
++  for (auto it = sites.lower_bound(std::string(origin));
++       it != sites.end() && it->first.starts_with(origin); ++it) {
++    const std::string& key = it->first;
++    if (key.size() > origin.size() && key[origin.size()] == '/' &&
++        spec.starts_with(key) && (!best || key.size() > best->size())) {
++      best = &key;
++    }
++  }
++  return best;
++}
++
++// The serialized origin used for prefix keys; for file: URLs "file://".
++std::string PrefixRangeForUrl(const GURL& url) {
++  if (url.SchemeIsFile()) {
++    return "file://";
++  }
++  url::Origin origin = url::Origin::Create(url);
++  return origin.opaque() ? std::string() : origin.Serialize();
++}
++
++}  // namespace
++
++bool IsSecureScheme(const GURL& url) {
++  return url.SchemeIs(url::kHttpsScheme) || url.SchemeIs(url::kWssScheme);
++}
++
++std::optional<std::string> NormalizeSiteKey(std::string_view raw_key) {
++  std::string_view key = base::TrimWhitespaceASCII(raw_key, base::TRIM_ALL);
++  bool secure = false;
++  if (key.starts_with(kSecureKeyPrefix)) {
++    secure = true;
++    key.remove_prefix(kSecureKeyPrefix.size());
++  }
++  if (key.empty()) {
++    return std::nullopt;
++  }
++
++  std::string lower = base::ToLowerASCII(key);
++  if (!secure && IsSchemeKey(lower)) {
++    std::string_view scheme(lower.data(), lower.size() - 1);
++    if (IsNetworkScheme(scheme) || scheme == url::kFileScheme) {
++      return lower;
++    }
++    return std::nullopt;
++  }
++
++  if (key.find("://") != std::string_view::npos) {
++    if (secure) {
++      return std::nullopt;
++    }
++    GURL url(key);
++    if (!url.is_valid()) {
++      return std::nullopt;
++    }
++    if (url.SchemeIsFile()) {
++      return url.spec();
++    }
++    if (!IsNetworkScheme(url.scheme()) || !url.has_host()) {
++      return std::nullopt;
++    }
++    if ((url.has_path() && url.path() != "/") || url.has_query()) {
++      return url.GetWithoutRef().spec();
++    }
++    return url::Origin::Create(url).Serialize();
++  }
++
++  // A domain or an IP address.
++  while (!lower.empty() && lower.back() == '.') {
++    lower.pop_back();
++  }
++  if (lower.empty() || lower.find_first_of("/?#@ ") != std::string::npos) {
++    return std::nullopt;
++  }
++  GURL url("http://" + lower + "/");
++  if (!url.is_valid() || !url.has_host()) {
++    return std::nullopt;
++  }
++  std::string host(url.host());
++  return secure ? base::StrCat({kSecureKeyPrefix, host}) : host;
++}
++
++std::string DomainKeyForUrl(const GURL& url, bool secure_only) {
++  if (!url.is_valid() || !url.has_host() || !IsNetworkScheme(url.scheme())) {
++    return std::string();
++  }
++  std::string domain;
++  if (!url.HostIsIPAddress()) {
++    domain = net::registry_controlled_domains::GetDomainAndRegistry(
++        url, INCLUDE_PRIVATE_REGISTRIES);
++  }
++  if (domain.empty()) {
++    domain = std::string(url.host());
++  }
++  return secure_only ? base::StrCat({kSecureKeyPrefix, domain}) : domain;
++}
++
++std::vector<std::string> CandidateKeysForUrl(const GURL& url) {
++  std::vector<std::string> keys;
++  if (!url.is_valid()) {
++    return keys;
++  }
++  if (IsNetworkScheme(url.scheme()) && url.has_host()) {
++    keys.push_back(url::Origin::Create(url).Serialize());
++    const bool secure = IsSecureScheme(url);
++    std::string host(url.host());
++    if (url.HostIsIPAddress()) {
++      if (secure) {
++        keys.push_back(base::StrCat({kSecureKeyPrefix, host}));
++      }
++      keys.push_back(host);
++    } else {
++      std::string_view label(host);
++      while (!label.empty()) {
++        if (secure) {
++          keys.push_back(base::StrCat({kSecureKeyPrefix, label}));
++        }
++        keys.emplace_back(label);
++        size_t dot = label.find('.');
++        if (dot == std::string_view::npos) {
++          break;
++        }
++        label.remove_prefix(dot + 1);
++      }
++    }
++  }
++  keys.push_back(base::StrCat({url.scheme(), ":"}));
++  return keys;
++}
++
++SiteRule::SiteRule() = default;
++SiteRule::SiteRule(const SiteRule&) = default;
++SiteRule& SiteRule::operator=(const SiteRule&) = default;
++SiteRule::~SiteRule() = default;
++
++Policy::Policy() = default;
++Policy::Policy(const Policy& other)
++    : default_capabilities(other.default_capabilities),
++      trusted_capabilities(other.trusted_capabilities),
++      untrusted_capabilities(other.untrusted_capabilities),
++      enforced(other.enforced),
++      auto_allow_top(other.auto_allow_top),
++      sites(other.sites),
++      temporary_sites(other.temporary_sites),
++      xss_user_choices(other.xss_user_choices.Clone()) {}
++Policy& Policy::operator=(const Policy& other) {
++  if (this != &other) {
++    *this = Policy(other);
++  }
++  return *this;
++}
++Policy::Policy(Policy&&) = default;
++Policy& Policy::operator=(Policy&&) = default;
++Policy::~Policy() = default;
++
++CapabilitySet Policy::PresetCapabilities(TrustLevel level) const {
++  switch (level) {
++    case TrustLevel::kTrusted:
++      return trusted_capabilities;
++    case TrustLevel::kUntrusted:
++      return untrusted_capabilities;
++    case TrustLevel::kDefault:
++    case TrustLevel::kCustom:
++      return default_capabilities;
++  }
++}
++
++const SiteRule* Policy::FindRule(std::string_view key, bool* temporary) const {
++  std::string key_string(key);
++  if (auto it = temporary_sites.find(key_string);
++      it != temporary_sites.end()) {
++    *temporary = true;
++    return &it->second;
++  }
++  if (auto it = sites.find(key_string); it != sites.end()) {
++    *temporary = false;
++    return &it->second;
++  }
++  return nullptr;
++}
++
++const SiteRule* Policy::MatchRule(const GURL& url,
++                                  std::string* key,
++                                  bool* temporary) const {
++  if (!url.is_valid()) {
++    return nullptr;
++  }
++  std::string range = PrefixRangeForUrl(url);
++  if (!range.empty()) {
++    const std::string* temp_key = FindPrefixKey(temporary_sites, url, range);
++    const std::string* key_found = FindPrefixKey(sites, url, range);
++    if (temp_key && (!key_found || temp_key->size() >= key_found->size())) {
++      *key = *temp_key;
++      *temporary = true;
++      return &temporary_sites.at(*temp_key);
++    }
++    if (key_found) {
++      *key = *key_found;
++      *temporary = false;
++      return &sites.at(*key_found);
++    }
++  }
++  for (std::string& candidate : CandidateKeysForUrl(url)) {
++    if (const SiteRule* rule = FindRule(candidate, temporary)) {
++      *key = std::move(candidate);
++      return rule;
++    }
++  }
++  return nullptr;
++}
++
++Evaluation Policy::Evaluate(const GURL& url, const GURL& top_url) const {
++  Evaluation result;
++  const SiteRule* rule = MatchRule(url, &result.key, &result.temporary);
++  if (!rule) {
++    result.level = TrustLevel::kDefault;
++    result.capabilities = default_capabilities;
++    if (auto_allow_top && top_url.is_valid() &&
++        IsNetworkScheme(top_url.scheme()) && url.is_valid() &&
++        net::registry_controlled_domains::SameDomainOrHost(
++            url, top_url, INCLUDE_PRIVATE_REGISTRIES)) {
++      result.level = TrustLevel::kTrusted;
++      result.capabilities = trusted_capabilities;
++      result.temporary = true;
++      result.auto_trusted = true;
++    }
++  } else if (rule->level == TrustLevel::kCustom) {
++    result.level = TrustLevel::kCustom;
++    result.capabilities = rule->capabilities;
++    if (!rule->contextual.empty() && top_url.is_valid()) {
++      for (std::string& candidate : CandidateKeysForUrl(top_url)) {
++        if (auto it = rule->contextual.find(candidate);
++            it != rule->contextual.end()) {
++          result.capabilities = it->second;
++          result.context_key = std::move(candidate);
++          break;
++        }
++      }
++    }
++  } else {
++    result.level = rule->level;
++    result.capabilities = PresetCapabilities(rule->level);
++  }
++  if (!enforced) {
++    result.capabilities = kAllCapabilities;
++  }
++  return result;
++}
++
++void Policy::SetRule(const std::string& key,
++                     TrustLevel level,
++                     CapabilitySet custom_capabilities,
++                     bool temporary) {
++  if (level == TrustLevel::kDefault) {
++    RemoveRule(key);
++    return;
++  }
++  auto& target = temporary ? temporary_sites : sites;
++  SiteRule& rule = target[key];
++  if (level != TrustLevel::kCustom) {
++    rule.contextual.clear();
++  }
++  rule.level = level;
++  rule.capabilities =
++      level == TrustLevel::kCustom ? custom_capabilities & kAllCapabilities : 0;
++  if (!temporary) {
++    temporary_sites.erase(key);
++  }
++}
++
++void Policy::SetContextualRule(const std::string& key,
++                               const std::string& context_key,
++                               std::optional<CapabilitySet> capabilities,
++                               bool temporary) {
++  auto& target = temporary ? temporary_sites : sites;
++  auto it = target.find(key);
++  if (it == target.end() || it->second.level != TrustLevel::kCustom) {
++    if (!capabilities) {
++      return;
++    }
++    SiteRule rule;
++    rule.level = TrustLevel::kCustom;
++    // Outside of |context_key| the site keeps what it had so far.
++    bool unused;
++    const SiteRule* existing = FindRule(key, &unused);
++    rule.capabilities = existing
++                            ? (existing->level == TrustLevel::kCustom
++                                   ? existing->capabilities
++                                   : PresetCapabilities(existing->level))
++                            : default_capabilities;
++    it = target.insert_or_assign(key, std::move(rule)).first;
++  }
++  if (capabilities) {
++    it->second.contextual[context_key] = *capabilities & kAllCapabilities;
++  } else {
++    it->second.contextual.erase(context_key);
++  }
++}
++
++void Policy::RemoveRule(const std::string& key) {
++  sites.erase(key);
++  temporary_sites.erase(key);
++}
++
++void Policy::RevokeTemporary() {
++  temporary_sites.clear();
++}
++
++base::DictValue Policy::ToPolicyDict() const {
++  base::ListValue trusted;
++  base::ListValue untrusted;
++  base::DictValue custom;
++  for (const auto& [key, rule] : sites) {
++    switch (rule.level) {
++      case TrustLevel::kTrusted:
++        trusted.Append(key);
++        break;
++      case TrustLevel::kUntrusted:
++        untrusted.Append(key);
++        break;
++      case TrustLevel::kCustom: {
++        base::DictValue entry;
++        entry.Set("capabilities", CapabilityList(rule.capabilities));
++        if (!rule.contextual.empty()) {
++          base::DictValue contextual;
++          for (const auto& [context_key, capabilities] : rule.contextual) {
++            contextual.Set(context_key, PresetDict(capabilities));
++          }
++          entry.Set("contextual", std::move(contextual));
++        }
++        entry.Set("temp", false);
++        custom.Set(key, std::move(entry));
++        break;
++      }
++      case TrustLevel::kDefault:
++        break;
++    }
++  }
++  return base::DictValue()
++      .Set("DEFAULT", PresetDict(default_capabilities))
++      .Set("TRUSTED", PresetDict(trusted_capabilities))
++      .Set("UNTRUSTED", PresetDict(untrusted_capabilities))
++      .Set("sites", base::DictValue()
++                        .Set("trusted", std::move(trusted))
++                        .Set("untrusted", std::move(untrusted))
++                        .Set("custom", std::move(custom)))
++      .Set("enforced", enforced)
++      .Set("autoAllowTop", auto_allow_top);
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/policy.h b/chrome/browser/sechromium/script_blocker/policy.h
+new file mode 100644
+index 0000000..38822c7
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/policy.h
+@@ -0,0 +1,153 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_POLICY_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_POLICY_H_
++
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/values.h"
++#include "chrome/browser/sechromium/script_blocker/capability.h"
++#include "url/gurl.h"
++
++namespace script_blocker {
++
++// The section sign that marks an HTTPS-only domain key ("§:example.com").
++inline constexpr std::string_view kSecureKeyPrefix = "\xC2\xA7:";
++
++// Site keys
++// ---------
++// A rule is stored under a site key, in one of these forms:
++//   "§:example.com"        example.com and its subdomains, https/wss only.
++//   "example.com"          example.com and its subdomains, any http(s)/ws(s).
++//   "https://a.example"    exactly that origin (scheme, host and port).
++//   "https://a.example/p"  URLs starting with that prefix.
++//   "https:"               every URL with that scheme.
++// IP addresses are written like domains but only match themselves.
++//
++// For a URL, the most specific matching key wins: a URL-prefix key (longest
++// first), then the exact origin, then domain keys from the full host up to
++// the last label (a "§:" key before the plain key at each level, for secure
++// URLs), then a scheme key. A URL without a matching key gets the DEFAULT
++// preset.
++
++// Normalizes a key read from a policy file or typed by the user. Returns
++// std::nullopt for keys that cannot match anything in this browser.
++std::optional<std::string> NormalizeSiteKey(std::string_view key);
++
++// The keys the UI offers for a URL: "§:<registrable domain>" (secure URLs)
++// or "<registrable domain>", falling back to the host for IP addresses and
++// hosts without a registrable domain. Empty for URLs without a host.
++std::string DomainKeyForUrl(const GURL& url, bool secure_only);
++
++// Whether |url| uses a scheme that "§:" keys match.
++bool IsSecureScheme(const GURL& url);
++
++enum class TrustLevel {
++  kDefault = 0,
++  kTrusted = 1,
++  kUntrusted = 2,
++  kCustom = 3,
++};
++
++struct SiteRule {
++  SiteRule();
++  SiteRule(const SiteRule&);
++  SiteRule& operator=(const SiteRule&);
++  ~SiteRule();
++
++  // kTrusted, kUntrusted or kCustom.
++  TrustLevel level = TrustLevel::kTrusted;
++  // The capabilities of a kCustom rule.
++  CapabilitySet capabilities = 0;
++  // Per-top-level-site overrides of a kCustom rule, keyed by site key.
++  std::map<std::string, CapabilitySet> contextual;
++};
++
++// The result of looking a URL up in a policy.
++struct Evaluation {
++  CapabilitySet capabilities = 0;
++  TrustLevel level = TrustLevel::kDefault;
++  // The key of the rule that decided, empty for DEFAULT.
++  std::string key;
++  bool temporary = false;
++  // True if the top-level site was trusted automatically.
++  bool auto_trusted = false;
++  // The contextual key that applied, if any.
++  std::string context_key;
++};
++
++// A Script Blocker policy: three presets plus per-site rules. Temporary
++// rules live next to the permanent ones and shadow them; they are never
++// written to disk.
++class Policy {
++ public:
++  Policy();
++  Policy(const Policy&);
++  Policy& operator=(const Policy&);
++  Policy(Policy&&);
++  Policy& operator=(Policy&&);
++  ~Policy();
++
++  CapabilitySet default_capabilities = kFactoryDefaultCapabilities;
++  CapabilitySet trusted_capabilities = kFactoryTrustedCapabilities;
++  CapabilitySet untrusted_capabilities = kFactoryUntrustedCapabilities;
++  // When false, nothing is restricted.
++  bool enforced = true;
++  // When true, a top-level site without a rule is treated as TRUSTED while
++  // it is the top-level site.
++  bool auto_allow_top = false;
++  std::map<std::string, SiteRule> sites;
++  std::map<std::string, SiteRule> temporary_sites;
++  // Stored as imported ("source>target": "allow" | "block"); the XSS filter
++  // that would use them is not implemented.
++  base::DictValue xss_user_choices;
++
++  CapabilitySet PresetCapabilities(TrustLevel level) const;
++
++  // The capabilities of |url| when the top-level document is |top_url|
++  // (which may be empty).
++  Evaluation Evaluate(const GURL& url, const GURL& top_url) const;
++
++  // The rule stored under |key| (temporary first), or nullptr.
++  const SiteRule* FindRule(std::string_view key, bool* temporary) const;
++
++  // Sets (or with kDefault, removes) the rule under |key|. A permanent
++  // change also drops a temporary rule under the same key.
++  void SetRule(const std::string& key,
++               TrustLevel level,
++               CapabilitySet custom_capabilities,
++               bool temporary);
++  // Sets or clears a contextual override of the custom rule under |key|.
++  // Creates a custom rule with no capabilities if there is none.
++  void SetContextualRule(const std::string& key,
++                         const std::string& context_key,
++                         std::optional<CapabilitySet> capabilities,
++                         bool temporary);
++  void RemoveRule(const std::string& key);
++  void RevokeTemporary();
++
++  // Serializes the permanent part in the policy file format:
++  // {DEFAULT, TRUSTED, UNTRUSTED, sites: {trusted, untrusted, custom},
++  //  enforced, autoAllowTop}.
++  base::DictValue ToPolicyDict() const;
++
++ private:
++  // The rule that matches |url| best, with its key.
++  const SiteRule* MatchRule(const GURL& url,
++                            std::string* key,
++                            bool* temporary) const;
++};
++
++// Candidate keys for |url|, most specific first (URL-prefix keys are
++// handled separately by Policy).
++std::vector<std::string> CandidateKeysForUrl(const GURL& url);
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_POLICY_H_
+diff --git a/chrome/browser/sechromium/script_blocker/policy_io.cc b/chrome/browser/sechromium/script_blocker/policy_io.cc
+new file mode 100644
+index 0000000..61db8bb
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/policy_io.cc
+@@ -0,0 +1,308 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/policy_io.h"
++
++#include <utility>
++
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++
++namespace script_blocker {
++
++namespace {
++
++// The capability set of the format this browser writes. Readers use it to
++// tell which capabilities an exporting browser knew about.
++constexpr char kExportFormatVersion[] = "13.6";
++
++constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
++constexpr std::string_view kUntrustedSection = "[UNTRUSTED]";
++
++CapabilitySet ParseCapabilities(const base::DictValue* preset,
++                                CapabilitySet fallback) {
++  if (!preset) {
++    return fallback;
++  }
++  const base::ListValue* list = preset->FindList("capabilities");
++  if (!list) {
++    return fallback;
++  }
++  CapabilitySet result = 0;
++  for (const base::Value& item : *list) {
++    if (!item.is_string()) {
++      continue;
++    }
++    if (std::optional<Capability> capability =
++            CapabilityFromName(item.GetString())) {
++      result |= CapabilityBit(*capability);
++    }
++  }
++  return result;
++}
++
++bool IsTemporary(const base::DictValue& entry) {
++  return entry.FindBool("temp").value_or(false);
++}
++
++void AddRule(Policy& policy,
++             ImportResult& result,
++             const std::string& raw_key,
++             SiteRule rule,
++             bool temporary) {
++  std::optional<std::string> key = NormalizeSiteKey(raw_key);
++  if (!key) {
++    ++result.skipped;
++    return;
++  }
++  const TrustLevel level = rule.level;
++  auto& target = temporary ? policy.temporary_sites : policy.sites;
++  // A key listed twice: the later list wins (custom after untrusted after
++  // trusted), as the lists are read in that order.
++  target.insert_or_assign(*key, std::move(rule));
++  if (temporary) {
++    ++result.temporary;
++    return;
++  }
++  switch (level) {
++    case TrustLevel::kTrusted:
++      ++result.trusted;
++      break;
++    case TrustLevel::kUntrusted:
++      ++result.untrusted;
++      break;
++    case TrustLevel::kCustom:
++      ++result.custom;
++      break;
++    case TrustLevel::kDefault:
++      break;
++  }
++}
++
++void AddKeyList(Policy& policy,
++                ImportResult& result,
++                const base::ListValue* keys,
++                TrustLevel level,
++                bool temporary) {
++  if (!keys) {
++    return;
++  }
++  for (const base::Value& item : *keys) {
++    if (!item.is_string()) {
++      ++result.skipped;
++      continue;
++    }
++    SiteRule rule;
++    rule.level = level;
++    AddRule(policy, result, item.GetString(), std::move(rule), temporary);
++  }
++}
++
++// Reads a "policy" object into |out| (which starts with factory settings).
++bool ParsePolicyDict(const base::DictValue& dict,
++                     Policy& out,
++                     ImportResult& result) {
++  const base::DictValue* sites = dict.FindDict("sites");
++  if (!sites && !dict.FindDict("DEFAULT") && !dict.FindDict("TRUSTED")) {
++    result.error = "no policy found";
++    return false;
++  }
++  out.default_capabilities =
++      ParseCapabilities(dict.FindDict("DEFAULT"), out.default_capabilities);
++  out.trusted_capabilities =
++      ParseCapabilities(dict.FindDict("TRUSTED"), out.trusted_capabilities);
++  out.untrusted_capabilities = ParseCapabilities(dict.FindDict("UNTRUSTED"),
++                                                 out.untrusted_capabilities);
++  out.enforced = dict.FindBool("enforced").value_or(true);
++  out.auto_allow_top = dict.FindBool("autoAllowTop").value_or(false);
++  if (!sites) {
++    return true;
++  }
++
++  AddKeyList(out, result, sites->FindList("trusted"), TrustLevel::kTrusted,
++             /*temporary=*/false);
++  AddKeyList(out, result, sites->FindList("untrusted"), TrustLevel::kUntrusted,
++             /*temporary=*/false);
++  // Older files list temporarily trusted sites separately.
++  AddKeyList(out, result, sites->FindList("temp"), TrustLevel::kTrusted,
++             /*temporary=*/true);
++
++  if (const base::DictValue* custom = sites->FindDict("custom")) {
++    for (const auto [key, value] : *custom) {
++      if (!value.is_dict()) {
++        ++result.skipped;
++        continue;
++      }
++      const base::DictValue& entry = value.GetDict();
++      SiteRule rule;
++      rule.level = TrustLevel::kCustom;
++      rule.capabilities = ParseCapabilities(&entry, 0);
++      if (const base::DictValue* contextual = entry.FindDict("contextual")) {
++        for (const auto [context_key, context_value] : *contextual) {
++          std::optional<std::string> normalized =
++              NormalizeSiteKey(context_key);
++          if (!normalized || !context_value.is_dict()) {
++            ++result.skipped;
++            continue;
++          }
++          rule.contextual[*normalized] =
++              ParseCapabilities(&context_value.GetDict(), 0);
++        }
++      }
++      AddRule(out, result, key, std::move(rule), IsTemporary(entry));
++    }
++  }
++  return true;
++}
++
++// Reads a plain-text site list.
++void ParseSiteList(std::string_view text, Policy& out, ImportResult& result) {
++  TrustLevel level = TrustLevel::kTrusted;
++  for (std::string_view token :
++       base::SplitStringPiece(text, base::kWhitespaceASCII,
++                              base::TRIM_WHITESPACE,
++                              base::SPLIT_WANT_NONEMPTY)) {
++    if (base::EqualsCaseInsensitiveASCII(token, kUntrustedSection)) {
++      level = TrustLevel::kUntrusted;
++      continue;
++    }
++    // Site lists hold domains and addresses; a single word is more likely
++    // stray text than a site.
++    if (token.find_first_of(".:") == std::string_view::npos) {
++      ++result.skipped;
++      continue;
++    }
++    SiteRule rule;
++    rule.level = level;
++    AddRule(out, result, std::string(token), std::move(rule),
++            /*temporary=*/false);
++  }
++}
++
++}  // namespace
++
++ImportResult ImportPolicy(std::string_view text,
++                          ImportMode mode,
++                          Policy& policy) {
++  ImportResult result;
++  if (text.starts_with(kUtf8Bom)) {
++    text.remove_prefix(kUtf8Bom.size());
++  }
++
++  Policy parsed;
++  const base::DictValue* xss_user_choices = nullptr;
++  std::optional<base::Value> json =
++      base::JSONReader::Read(text, base::JSON_ALLOW_TRAILING_COMMAS);
++  if (json && json->is_dict()) {
++    const base::DictValue& root = json->GetDict();
++    if (const base::DictValue* policy_dict = root.FindDict("policy")) {
++      if (!ParsePolicyDict(*policy_dict, parsed, result)) {
++        return result;
++      }
++      xss_user_choices = root.FindDict("xssUserChoices");
++    } else if (root.FindDict("sites") || root.FindDict("DEFAULT")) {
++      if (!ParsePolicyDict(root, parsed, result)) {
++        return result;
++      }
++    } else if (const std::string* list = root.FindString("whitelist")) {
++      ParseSiteList(*list, parsed, result);
++    } else {
++      result.error = "unrecognized settings file";
++      return result;
++    }
++  } else if (json) {
++    result.error = "unrecognized settings file";
++    return result;
++  } else {
++    std::string_view trimmed =
++        base::TrimWhitespaceASCII(text, base::TRIM_LEADING);
++    if (trimmed.starts_with("{") || trimmed.starts_with("[{")) {
++      result.error = "malformed JSON";
++      return result;
++    }
++    ParseSiteList(text, parsed, result);
++  }
++
++  const size_t imported =
++      result.trusted + result.untrusted + result.custom + result.temporary;
++  if (imported == 0 && (result.skipped > 0 || !json)) {
++    result.error = "no usable site entries";
++    return result;
++  }
++
++  if (xss_user_choices) {
++    for (const auto [key, value] : *xss_user_choices) {
++      if (value.is_string() &&
++          (value.GetString() == "allow" || value.GetString() == "block")) {
++        parsed.xss_user_choices.Set(key, value.GetString());
++      }
++    }
++  }
++
++  if (mode == ImportMode::kReplace) {
++    if (!xss_user_choices) {
++      // Files without choices leave the stored ones alone.
++      parsed.xss_user_choices = policy.xss_user_choices.Clone();
++    }
++    policy = std::move(parsed);
++  } else {
++    for (auto& [key, rule] : parsed.sites) {
++      policy.temporary_sites.erase(key);
++      policy.sites.insert_or_assign(key, std::move(rule));
++    }
++    for (auto& [key, rule] : parsed.temporary_sites) {
++      policy.temporary_sites.insert_or_assign(key, std::move(rule));
++    }
++    for (const auto [key, value] : parsed.xss_user_choices) {
++      policy.xss_user_choices.Set(key, value.Clone());
++    }
++  }
++  result.success = true;
++  return result;
++}
++
++std::string ExportPolicy(const Policy& policy) {
++  base::ListValue known;
++  for (Capability capability : AllCapabilities()) {
++    known.Append(CapabilityName(capability));
++  }
++  base::DictValue root =
++      base::DictValue()
++          .Set("exportMeta", base::DictValue()
++                                 .Set("version", kExportFormatVersion)
++                                 .Set("knownCapabilities", std::move(known)))
++          .Set("policy", policy.ToPolicyDict())
++          .Set("xssUserChoices", policy.xss_user_choices.Clone());
++  return base::WriteJsonWithOptions(root, base::JSONWriter::OPTIONS_PRETTY_PRINT)
++      .value_or(std::string());
++}
++
++base::DictValue PolicyToPrefValue(const Policy& policy) {
++  return base::DictValue()
++      .Set("policy", policy.ToPolicyDict())
++      .Set("xssUserChoices", policy.xss_user_choices.Clone());
++}
++
++Policy PolicyFromPrefValue(const base::DictValue& value) {
++  Policy policy;
++  const base::DictValue* policy_dict = value.FindDict("policy");
++  if (!policy_dict) {
++    return policy;
++  }
++  ImportResult unused;
++  Policy parsed;
++  if (!ParsePolicyDict(*policy_dict, parsed, unused)) {
++    return policy;
++  }
++  if (const base::DictValue* xss = value.FindDict("xssUserChoices")) {
++    parsed.xss_user_choices = xss->Clone();
++  }
++  // Temporary rules never come from the preference.
++  parsed.temporary_sites.clear();
++  return parsed;
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/policy_io.h b/chrome/browser/sechromium/script_blocker/policy_io.h
+new file mode 100644
+index 0000000..590914d
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/policy_io.h
+@@ -0,0 +1,69 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_POLICY_IO_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_POLICY_IO_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/values.h"
++#include "chrome/browser/sechromium/script_blocker/policy.h"
++
++namespace script_blocker {
++
++// Reading and writing policies in the JSON settings format used by common
++// per-site script blockers, so that existing lists of trusted and untrusted
++// sites can be brought over:
++//
++//   {"exportMeta": {"version", "knownCapabilities"},   (optional)
++//    "policy": {"DEFAULT", "TRUSTED", "UNTRUSTED",
++//               "sites": {"trusted": [key...], "untrusted": [key...],
++//                         "custom": {key: {"capabilities": [...],
++//                                          "contextual": {topKey: {...}},
++//                                          "temp": bool}},
++//                         "temp": [key...]},           (optional)
++//               "enforced": bool, "autoAllowTop": bool},
++//    "xssUserChoices": {"source>target": "allow"|"block"},
++//    ...}
++//
++// Also accepted: the bare "policy" object, and plain-text site lists
++// (site keys separated by white space, with an optional "[UNTRUSTED]" line
++// before the untrusted sites). Unknown keys and capabilities are ignored.
++
++enum class ImportMode {
++  // The imported policy replaces the current one (presets, options, sites).
++  kReplace,
++  // Imported site rules are added to the current policy, replacing rules
++  // under the same key. Presets and options are kept.
++  kMerge,
++};
++
++struct ImportResult {
++  bool success = false;
++  // English diagnostic for logs; the UI shows its own message.
++  std::string error;
++  size_t trusted = 0;
++  size_t untrusted = 0;
++  size_t custom = 0;
++  size_t temporary = 0;
++  size_t skipped = 0;
++};
++
++// Parses |text| and applies it to |policy|. On failure |policy| is unchanged.
++ImportResult ImportPolicy(std::string_view text,
++                          ImportMode mode,
++                          Policy& policy);
++
++// The full settings file for |policy| (permanent rules only), as pretty-
++// printed JSON.
++std::string ExportPolicy(const Policy& policy);
++
++// The profile preference holds {"policy": ..., "xssUserChoices": ...}.
++base::DictValue PolicyToPrefValue(const Policy& policy);
++Policy PolicyFromPrefValue(const base::DictValue& value);
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_POLICY_IO_H_
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+new file mode 100644
+index 0000000..8b1e073
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+@@ -0,0 +1,187 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/script_blocker_hooks.h"
++
++#include <utility>
++#include <vector>
++
++#include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "net/base/net_errors.h"
++#include "net/http/http_request_headers.h"
++#include "services/network/public/mojom/web_transport.mojom.h"
++#include "services/network/public/mojom/websocket.mojom.h"
++#include "third_party/blink/public/mojom/navigation/renderer_content_settings.mojom.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace script_blocker {
++
++namespace {
++
++// The QUIC error code reported with a blocked WebTransport session
++// (QUIC_INTERNAL_ERROR); the session never reaches the network.
++constexpr int32_t kQuicInternalError = 1;
++
++ScriptBlockerService* EnforcingService(content::BrowserContext* context) {
++  ScriptBlockerService* service = ScriptBlockerService::Get(context);
++  return service && service->policy().enforced ? service : nullptr;
++}
++
++// Whether the frame's page may contact |url| ("fetch" on the target).
++bool AllowConnection(content::RenderFrameHost* frame,
++                     const GURL& url,
++                     const GURL& fallback_top_url) {
++  ScriptBlockerService* service =
++      frame ? EnforcingService(frame->GetBrowserContext()) : nullptr;
++  if (!service) {
++    return true;
++  }
++  GURL top_url = ScriptBlockerService::TopUrlForFrame(frame);
++  if (!top_url.is_valid()) {
++    top_url = fallback_top_url;
++  }
++  bool allowed = HasCapability(service->GetCapabilities(url, top_url),
++                               Capability::kFetch);
++  ScriptBlockerPageData::Record(frame, url, Capability::kFetch, allowed,
++                                /*is_document=*/false);
++  return allowed;
++}
++
++}  // namespace
++
++bool ShouldInterceptWebSocket(content::RenderFrameHost* frame) {
++  return frame && EnforcingService(frame->GetBrowserContext());
++}
++
++void CreateWebSocket(
++    content::RenderFrameHost* frame,
++    content::ContentBrowserClient::WebSocketFactory factory,
++    const GURL& url,
++    const std::optional<std::string>& user_agent,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
++        handshake_client,
++    content::ContentBrowserClient::WebSocketOptions options) {
++  if (!AllowConnection(frame, url, GURL())) {
++    // Dropping the handshake client fails the connection in the page.
++    return;
++  }
++  std::vector<network::mojom::HttpHeaderPtr> additional_headers;
++  if (user_agent) {
++    additional_headers.push_back(network::mojom::HttpHeader::New(
++        net::HttpRequestHeaders::kUserAgent, *user_agent));
++  }
++  std::move(factory).Run(url, std::move(additional_headers),
++                         std::move(handshake_client), mojo::NullRemote(),
++                         std::move(options.header_client));
++}
++
++bool MaybeBlockWebTransport(
++    int process_id,
++    int frame_routing_id,
++    const GURL& url,
++    const url::Origin& initiator_origin,
++    mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>&
++        handshake_client,
++    content::ContentBrowserClient::WillCreateWebTransportCallback& callback) {
++  content::RenderFrameHost* frame =
++      content::RenderFrameHost::FromID(process_id, frame_routing_id);
++  if (!frame || AllowConnection(frame, url, initiator_origin.GetURL())) {
++    return false;
++  }
++  std::move(callback).Run(
++      std::move(handshake_client),
++      network::mojom::WebTransportError::New(
++          net::ERR_BLOCKED_BY_CLIENT, kQuicInternalError,
++          "Blocked by the Script Blocker", /*safe_to_report_details=*/false));
++  return true;
++}
++
++bool AllowWorker(content::BrowserContext* context,
++                 const GURL& worker_url,
++                 const std::optional<url::Origin>& top_frame_origin) {
++  ScriptBlockerService* service = EnforcingService(context);
++  if (!service) {
++    return true;
++  }
++  GURL top_url = top_frame_origin && !top_frame_origin->opaque()
++                     ? top_frame_origin->GetURL()
++                     : worker_url;
++  return HasCapability(service->GetCapabilities(worker_url, top_url),
++                       Capability::kScript);
++}
++
++std::optional<content::ContentBrowserClient::
++                  LocalNetworkAccessRequestPolicyOverride>
++LocalNetworkAccessOverride(content::BrowserContext* context,
++                           const url::Origin& origin) {
++  using Override =
++      content::ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride;
++  ScriptBlockerService* service = EnforcingService(context);
++  if (!service) {
++    return std::nullopt;
++  }
++  if (origin.opaque()) {
++    return Override::kBlockInsteadOfWarn;
++  }
++  GURL url = origin.GetURL();
++  // Judged as a top-level document: the origin is the requesting page.
++  return HasCapability(service->GetCapabilities(url, url), Capability::kLan)
++             ? Override::kForceAllow
++             : Override::kBlockInsteadOfWarn;
++}
++
++void UpdateRendererContentSettings(
++    content::NavigationHandle* navigation_handle,
++    blink::mojom::RendererContentSettings& settings) {
++  content::RenderFrameHost* frame = navigation_handle->GetRenderFrameHost();
++  ScriptBlockerService* service =
++      frame ? EnforcingService(frame->GetBrowserContext()) : nullptr;
++  // Error pages and security interstitials are browser-generated and keep
++  // their script, even when they commit for a blocked site's URL.
++  if (!service || navigation_handle->IsErrorPage()) {
++    return;
++  }
++  const GURL& url = navigation_handle->GetURL();
++  std::optional<url::Origin> origin = navigation_handle->GetOriginToCommit();
++  if (!origin) {
++    return;
++  }
++  GURL document_url =
++      ScriptBlockerService::DocumentUrlForPolicy(url, *origin);
++  if (document_url.is_valid() && !document_url.SchemeIsHTTPOrHTTPS() &&
++      !document_url.SchemeIsFile()) {
++    // Browser-internal pages (chrome:, chrome-untrusted: and the like) are
++    // not subject to the Script Blocker.
++    return;
++  }
++
++  content::RenderFrameHost* parent =
++      navigation_handle->GetParentFrameOrOuterDocument();
++  GURL top_url = parent ? ScriptBlockerService::TopUrlForFrame(parent)
++                        : document_url;
++  CapabilitySet capabilities =
++      service->GetCapabilities(document_url, top_url);
++
++  const bool allow_script = HasCapability(capabilities, Capability::kScript);
++  settings.allow_script = settings.allow_script && allow_script;
++  settings.allow_webgl = HasCapability(capabilities, Capability::kWebgl);
++  settings.allow_wasm = HasCapability(capabilities, Capability::kWasm);
++  settings.allow_lazy_load =
++      HasCapability(capabilities, Capability::kLazyLoad);
++  settings.allow_noscript_element =
++      HasCapability(capabilities, Capability::kNoscript);
++
++  // Subframe documents are listed in the page's UI; the top-level document
++  // is evaluated by the UI itself, as its page does not exist yet.
++  if (parent && document_url.is_valid()) {
++    ScriptBlockerPageData::Record(parent, document_url, Capability::kScript,
++                                  allow_script, /*is_document=*/true);
++  }
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+new file mode 100644
+index 0000000..161c3ab
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+@@ -0,0 +1,80 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_HOOKS_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_HOOKS_H_
++
++#include <optional>
++#include <string>
++
++#include "content/public/browser/content_browser_client.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "services/network/public/mojom/web_transport.mojom-forward.h"
++#include "services/network/public/mojom/websocket.mojom-forward.h"
++
++class GURL;
++
++namespace blink::mojom {
++class RendererContentSettings;
++}
++
++namespace content {
++class BrowserContext;
++class NavigationHandle;
++class RenderFrameHost;
++}  // namespace content
++
++namespace url {
++class Origin;
++}
++
++// Entry points from //chrome/browser into the Script Blocker, kept here so
++// that the upstream files only need one-line calls.
++namespace script_blocker {
++
++// WebSockets of documents and dedicated workers need "fetch" on the server.
++bool ShouldInterceptWebSocket(content::RenderFrameHost* frame);
++void CreateWebSocket(
++    content::RenderFrameHost* frame,
++    content::ContentBrowserClient::WebSocketFactory factory,
++    const GURL& url,
++    const std::optional<std::string>& user_agent,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
++        handshake_client,
++    content::ContentBrowserClient::WebSocketOptions options);
++
++// WebTransport sessions need "fetch" on the server. Returns true (and runs
++// |callback| with an error) if the session is blocked.
++bool MaybeBlockWebTransport(
++    int process_id,
++    int frame_routing_id,
++    const GURL& url,
++    const url::Origin& initiator_origin,
++    mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>&
++        handshake_client,
++    content::ContentBrowserClient::WillCreateWebTransportCallback& callback);
++
++// Service and shared workers run script: their site needs "script".
++bool AllowWorker(content::BrowserContext* context,
++                 const GURL& worker_url,
++                 const std::optional<url::Origin>& top_frame_origin);
++
++// How the local network access of a document from |origin| is handled: sites
++// with "lan" reach the local network without a prompt, all others need the
++// local network permission. std::nullopt if the Script Blocker is off.
++std::optional<content::ContentBrowserClient::
++                  LocalNetworkAccessRequestPolicyOverride>
++LocalNetworkAccessOverride(content::BrowserContext* context,
++                           const url::Origin& origin);
++
++// Applies the per-document capabilities (script, webgl, wasm, lazy_load,
++// noscript) to the settings sent with a navigation commit, and records the
++// document for the toolbar UI.
++void UpdateRendererContentSettings(
++    content::NavigationHandle* navigation_handle,
++    blink::mojom::RendererContentSettings& settings);
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_HOOKS_H_
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_page_data.cc b/chrome/browser/sechromium/script_blocker/script_blocker_page_data.cc
+new file mode 100644
+index 0000000..1952efe
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_page_data.cc
+@@ -0,0 +1,109 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "url/origin.h"
++
++namespace script_blocker {
++
++namespace {
++
++constexpr base::TimeDelta kNotifyDelay = base::Milliseconds(200);
++
++ScriptBlockerPageData::ChangeCallback& GetChangeCallback() {
++  static base::NoDestructor<ScriptBlockerPageData::ChangeCallback> callback;
++  return *callback;
++}
++
++}  // namespace
++
++PAGE_USER_DATA_KEY_IMPL(ScriptBlockerPageData);
++
++ScriptBlockerPageData::ScriptBlockerPageData(content::Page& page)
++    : PageUserData(page) {}
++
++ScriptBlockerPageData::~ScriptBlockerPageData() = default;
++
++// static
++void ScriptBlockerPageData::Record(content::RenderFrameHost* frame,
++                                   const GURL& url,
++                                   Capability capability,
++                                   bool allowed,
++                                   bool is_document) {
++  if (!frame || !url.is_valid()) {
++    return;
++  }
++  url::Origin origin = url::Origin::Create(url);
++  if (origin.opaque()) {
++    return;
++  }
++  ScriptBlockerPageData* data = GetOrCreateForPage(frame->GetPage());
++  if (!data) {
++    return;
++  }
++  OriginState& state = data->origins_[origin.Serialize()];
++  const OriginState before = state;
++  state.url = origin.GetURL();
++  state.has_document |= is_document;
++  if (allowed) {
++    state.allowed |= CapabilityBit(capability);
++  } else {
++    state.blocked |= CapabilityBit(capability);
++  }
++  if (state.allowed != before.allowed || state.blocked != before.blocked ||
++      state.has_document != before.has_document) {
++    data->ScheduleNotify();
++  }
++}
++
++// static
++void ScriptBlockerPageData::SetChangeCallback(ChangeCallback callback) {
++  GetChangeCallback() = std::move(callback);
++}
++
++int ScriptBlockerPageData::BlockedOriginCount() const {
++  int count = 0;
++  for (const auto& [key, state] : origins_) {
++    if (state.blocked) {
++      ++count;
++    }
++  }
++  return count;
++}
++
++void ScriptBlockerPageData::ScheduleNotify() {
++  if (notify_pending_ || !GetChangeCallback()) {
++    return;
++  }
++  notify_pending_ = true;
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&ScriptBlockerPageData::Notify,
++                     weak_factory_.GetWeakPtr()),
++      kNotifyDelay);
++}
++
++void ScriptBlockerPageData::Notify() {
++  notify_pending_ = false;
++  if (!page().IsPrimary() || !GetChangeCallback()) {
++    return;
++  }
++  content::WebContents* web_contents =
++      content::WebContents::FromRenderFrameHost(&page().GetMainDocument());
++  if (web_contents) {
++    GetChangeCallback().Run(web_contents);
++  }
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_page_data.h b/chrome/browser/sechromium/script_blocker/script_blocker_page_data.h
+new file mode 100644
+index 0000000..095b977
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_page_data.h
+@@ -0,0 +1,76 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_PAGE_DATA_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_PAGE_DATA_H_
++
++#include <map>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/sechromium/script_blocker/capability.h"
++#include "content/public/browser/page_user_data.h"
++#include "url/gurl.h"
++
++namespace content {
++class RenderFrameHost;
++class WebContents;
++}  // namespace content
++
++namespace script_blocker {
++
++// What the Script Blocker allowed and blocked on one page, per origin. Fed by
++// the request proxy and by document commits; read by the toolbar UI.
++class ScriptBlockerPageData
++    : public content::PageUserData<ScriptBlockerPageData> {
++ public:
++  struct OriginState {
++    // The origin as a URL (scheme://host[:port]/).
++    GURL url;
++    CapabilitySet allowed = 0;
++    CapabilitySet blocked = 0;
++    // Whether a document from this origin was loaded (top or subframe).
++    bool has_document = false;
++  };
++
++  ScriptBlockerPageData(const ScriptBlockerPageData&) = delete;
++  ScriptBlockerPageData& operator=(const ScriptBlockerPageData&) = delete;
++  ~ScriptBlockerPageData() override;
++
++  // Records a decision for a request or document of |frame|'s page.
++  static void Record(content::RenderFrameHost* frame,
++                     const GURL& url,
++                     Capability capability,
++                     bool allowed,
++                     bool is_document);
++
++  // Called (coalesced) when the data of a web contents' primary page
++  // changed. Set by the Android UI bridge.
++  using ChangeCallback = base::RepeatingCallback<void(content::WebContents*)>;
++  static void SetChangeCallback(ChangeCallback callback);
++
++  const std::map<std::string, OriginState>& origins() const {
++    return origins_;
++  }
++
++  // Number of origins with at least one blocked capability.
++  int BlockedOriginCount() const;
++
++ private:
++  friend PageUserData;
++  explicit ScriptBlockerPageData(content::Page& page);
++  PAGE_USER_DATA_KEY_DECL();
++
++  void ScheduleNotify();
++  void Notify();
++
++  std::map<std::string, OriginState> origins_;
++  bool notify_pending_ = false;
++  base::WeakPtrFactory<ScriptBlockerPageData> weak_factory_{this};
++};
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_PAGE_DATA_H_
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_service.cc b/chrome/browser/sechromium/script_blocker/script_blocker_service.cc
+new file mode 100644
+index 0000000..73ca31d
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_service.cc
+@@ -0,0 +1,260 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
++
++#include <utility>
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service_factory.h"
++#include "components/pref_registry/pref_registry_syncable.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/render_frame_host.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace script_blocker {
++
++namespace {
++
++constexpr char kPolicyPref[] = "sechromium.script_blocker.policy";
++
++}  // namespace
++
++class ScriptBlockerService::ParentObserver
++    : public ScriptBlockerService::Observer {
++ public:
++  explicit ParentObserver(ScriptBlockerService* owner) : owner_(owner) {}
++
++  void Observe(ScriptBlockerService* parent) { observation_.Observe(parent); }
++  void Reset() { observation_.Reset(); }
++
++  // ScriptBlockerService::Observer:
++  void OnScriptBlockerPolicyChanged() override { owner_->OnParentChanged(); }
++
++ private:
++  raw_ptr<ScriptBlockerService> owner_;
++  base::ScopedObservation<ScriptBlockerService, ScriptBlockerService::Observer>
++      observation_{this};
++};
++
++ScriptBlockerService::ScriptBlockerService(PrefService* prefs,
++                                           ScriptBlockerService* parent)
++    : prefs_(prefs), parent_(parent) {
++  if (parent_) {
++    parent_observer_ = std::make_unique<ParentObserver>(this);
++    parent_observer_->Observe(parent_);
++    policy_ = parent_->policy();
++    return;
++  }
++  if (prefs_) {
++    policy_ = PolicyFromPrefValue(prefs_->GetDict(kPolicyPref));
++  }
++}
++
++ScriptBlockerService::~ScriptBlockerService() = default;
++
++// static
++void ScriptBlockerService::RegisterProfilePrefs(
++    user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterDictionaryPref(kPolicyPref);
++}
++
++// static
++ScriptBlockerService* ScriptBlockerService::Get(
++    content::BrowserContext* context) {
++  if (!context) {
++    return nullptr;
++  }
++  return ScriptBlockerServiceFactory::GetForProfile(
++      Profile::FromBrowserContext(context));
++}
++
++CapabilitySet ScriptBlockerService::GetCapabilities(const GURL& url,
++                                                    const GURL& top_url) const {
++  return policy_.Evaluate(url, top_url).capabilities;
++}
++
++Evaluation ScriptBlockerService::Evaluate(const GURL& url,
++                                          const GURL& top_url) const {
++  return policy_.Evaluate(url, top_url);
++}
++
++// static
++GURL ScriptBlockerService::DocumentUrlForPolicy(const GURL& url,
++                                                const url::Origin& origin) {
++  if (!origin.opaque()) {
++    // about:blank, about:srcdoc and blob: documents inherit their origin.
++    if (url.SchemeIsHTTPOrHTTPS() || url.SchemeIsFile()) {
++      return url;
++    }
++    return origin.GetURL();
++  }
++  // Sandboxed and data: documents are judged by the origin that created
++  // them; without one they get the DEFAULT preset (an empty URL).
++  const url::SchemeHostPort& precursor =
++      origin.GetTupleOrPrecursorTupleIfOpaque();
++  return precursor.IsValid() ? precursor.GetURL() : GURL();
++}
++
++// static
++GURL ScriptBlockerService::TopUrlForFrame(content::RenderFrameHost* frame) {
++  if (!frame) {
++    return GURL();
++  }
++  content::RenderFrameHost* top = frame->GetOutermostMainFrame();
++  return DocumentUrlForPolicy(top->GetLastCommittedURL(),
++                              top->GetLastCommittedOrigin());
++}
++
++void ScriptBlockerService::SetRule(const std::string& key,
++                                   TrustLevel level,
++                                   CapabilitySet custom_capabilities,
++                                   bool temporary) {
++  if (is_incognito()) {
++    if (temporary) {
++      Policy own;
++      own.temporary_sites = std::move(own_temporary_sites_);
++      own.SetRule(key, level, custom_capabilities, /*temporary=*/true);
++      own_temporary_sites_ = std::move(own.temporary_sites);
++      OnParentChanged();
++      return;
++    }
++    own_temporary_sites_.erase(key);
++    parent_->SetRule(key, level, custom_capabilities, /*temporary=*/false);
++    return;
++  }
++  policy_.SetRule(key, level, custom_capabilities, temporary);
++  CommitPermanent();
++}
++
++void ScriptBlockerService::SetContextualRule(
++    const std::string& key,
++    const std::string& context_key,
++    std::optional<CapabilitySet> capabilities,
++    bool temporary) {
++  if (is_incognito()) {
++    if (temporary) {
++      Policy own = policy_;
++      own.temporary_sites = std::move(own_temporary_sites_);
++      own.SetContextualRule(key, context_key, capabilities, true);
++      own_temporary_sites_ = std::move(own.temporary_sites);
++      OnParentChanged();
++      return;
++    }
++    parent_->SetContextualRule(key, context_key, capabilities, false);
++    return;
++  }
++  policy_.SetContextualRule(key, context_key, capabilities, temporary);
++  CommitPermanent();
++}
++
++void ScriptBlockerService::SetPresetCapabilities(TrustLevel preset,
++                                                 CapabilitySet capabilities) {
++  if (is_incognito()) {
++    parent_->SetPresetCapabilities(preset, capabilities);
++    return;
++  }
++  capabilities &= kAllCapabilities;
++  switch (preset) {
++    case TrustLevel::kDefault:
++      policy_.default_capabilities = capabilities;
++      break;
++    case TrustLevel::kTrusted:
++      policy_.trusted_capabilities = capabilities;
++      break;
++    case TrustLevel::kUntrusted:
++      policy_.untrusted_capabilities = capabilities;
++      break;
++    case TrustLevel::kCustom:
++      return;
++  }
++  CommitPermanent();
++}
++
++void ScriptBlockerService::SetEnforced(bool enforced) {
++  if (is_incognito()) {
++    parent_->SetEnforced(enforced);
++    return;
++  }
++  policy_.enforced = enforced;
++  CommitPermanent();
++}
++
++void ScriptBlockerService::SetAutoAllowTop(bool auto_allow_top) {
++  if (is_incognito()) {
++    parent_->SetAutoAllowTop(auto_allow_top);
++    return;
++  }
++  policy_.auto_allow_top = auto_allow_top;
++  CommitPermanent();
++}
++
++void ScriptBlockerService::RevokeTemporary() {
++  if (is_incognito()) {
++    own_temporary_sites_.clear();
++    parent_->RevokeTemporary();
++    return;
++  }
++  policy_.RevokeTemporary();
++  NotifyObservers();
++}
++
++ImportResult ScriptBlockerService::Import(std::string_view text,
++                                          ImportMode mode) {
++  if (is_incognito()) {
++    return parent_->Import(text, mode);
++  }
++  ImportResult result = ImportPolicy(text, mode, policy_);
++  if (result.success) {
++    CommitPermanent();
++  }
++  return result;
++}
++
++std::string ScriptBlockerService::Export() const {
++  return ExportPolicy(policy_);
++}
++
++void ScriptBlockerService::AddObserver(Observer* observer) {
++  observers_.AddObserver(observer);
++}
++
++void ScriptBlockerService::RemoveObserver(Observer* observer) {
++  observers_.RemoveObserver(observer);
++}
++
++void ScriptBlockerService::Shutdown() {
++  if (parent_observer_) {
++    parent_observer_->Reset();
++  }
++  parent_ = nullptr;
++  prefs_ = nullptr;
++}
++
++void ScriptBlockerService::CommitPermanent() {
++  if (prefs_) {
++    prefs_->SetDict(kPolicyPref, PolicyToPrefValue(policy_));
++  }
++  NotifyObservers();
++}
++
++void ScriptBlockerService::OnParentChanged() {
++  if (!parent_) {
++    return;
++  }
++  policy_ = parent_->policy();
++  for (const auto& [key, rule] : own_temporary_sites_) {
++    policy_.temporary_sites.insert_or_assign(key, rule);
++  }
++  NotifyObservers();
++}
++
++void ScriptBlockerService::NotifyObservers() {
++  for (Observer& observer : observers_) {
++    observer.OnScriptBlockerPolicyChanged();
++  }
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_service.h b/chrome/browser/sechromium/script_blocker/script_blocker_service.h
+new file mode 100644
+index 0000000..2c94b4f
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_service.h
+@@ -0,0 +1,130 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_SERVICE_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_SERVICE_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/observer_list.h"
++#include "base/observer_list_types.h"
++#include "base/scoped_observation.h"
++#include "chrome/browser/sechromium/script_blocker/policy.h"
++#include "chrome/browser/sechromium/script_blocker/policy_io.h"
++#include "components/keyed_service/core/keyed_service.h"
++
++class GURL;
++class PrefService;
++class Profile;
++
++namespace content {
++class BrowserContext;
++class RenderFrameHost;
++}  // namespace content
++
++namespace url {
++class Origin;
++}  // namespace url
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}
++
++namespace script_blocker {
++
++// The profile's Script Blocker policy. Permanent rules are stored in a
++// profile preference; temporary rules are kept in memory only and end with
++// the browser session (or "revoke temporary permissions").
++//
++// An incognito profile has its own service: it sees the permanent rules of
++// its original profile, while its temporary rules stay in the incognito
++// session. Permanent changes made in incognito go to the original profile.
++class ScriptBlockerService : public KeyedService {
++ public:
++  class Observer : public base::CheckedObserver {
++   public:
++    // Called after any change of the policy.
++    virtual void OnScriptBlockerPolicyChanged() = 0;
++  };
++
++  // |prefs| is null for incognito services, which pass their |parent|.
++  ScriptBlockerService(PrefService* prefs, ScriptBlockerService* parent);
++  ScriptBlockerService(const ScriptBlockerService&) = delete;
++  ScriptBlockerService& operator=(const ScriptBlockerService&) = delete;
++  ~ScriptBlockerService() override;
++
++  static void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
++
++  // The service for |context|, or null (e.g. for system profiles).
++  static ScriptBlockerService* Get(content::BrowserContext* context);
++
++  // The capabilities of a resource at |url| loaded into a page whose
++  // top-level document is |top_url|.
++  CapabilitySet GetCapabilities(const GURL& url, const GURL& top_url) const;
++  Evaluation Evaluate(const GURL& url, const GURL& top_url) const;
++
++  // The capabilities of the document in |frame| (its committed URL; opaque
++  // origins are judged by their precursor), in the context of its top-level
++  // document.
++  static GURL DocumentUrlForPolicy(const GURL& url,
++                                   const url::Origin& origin);
++  static GURL TopUrlForFrame(content::RenderFrameHost* frame);
++
++  const Policy& policy() const { return policy_; }
++
++  void SetRule(const std::string& key,
++               TrustLevel level,
++               CapabilitySet custom_capabilities,
++               bool temporary);
++  void SetContextualRule(const std::string& key,
++                         const std::string& context_key,
++                         std::optional<CapabilitySet> capabilities,
++                         bool temporary);
++  void SetPresetCapabilities(TrustLevel preset, CapabilitySet capabilities);
++  void SetEnforced(bool enforced);
++  void SetAutoAllowTop(bool auto_allow_top);
++  void RevokeTemporary();
++
++  ImportResult Import(std::string_view text, ImportMode mode);
++  std::string Export() const;
++
++  void AddObserver(Observer* observer);
++  void RemoveObserver(Observer* observer);
++
++  base::WeakPtr<ScriptBlockerService> GetWeakPtr() {
++    return weak_factory_.GetWeakPtr();
++  }
++
++  // KeyedService:
++  void Shutdown() override;
++
++ private:
++  class ParentObserver;
++
++  bool is_incognito() const { return parent_ != nullptr; }
++
++  // Applies a change of the permanent policy: on the regular service it is
++  // saved and observers are notified; incognito services forward it.
++  void CommitPermanent();
++  void OnParentChanged();
++  void NotifyObservers();
++
++  raw_ptr<PrefService> prefs_;
++  raw_ptr<ScriptBlockerService> parent_;
++  // The effective policy. For incognito services: the parent's policy plus
++  // |own_temporary_sites_|.
++  Policy policy_;
++  std::map<std::string, SiteRule> own_temporary_sites_;
++  std::unique_ptr<ParentObserver> parent_observer_;
++  base::ObserverList<Observer> observers_;
++  base::WeakPtrFactory<ScriptBlockerService> weak_factory_{this};
++};
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_SERVICE_H_
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_service_factory.cc b/chrome/browser/sechromium/script_blocker/script_blocker_service_factory.cc
+new file mode 100644
+index 0000000..f5509c4
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_service_factory.cc
+@@ -0,0 +1,47 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service_factory.h"
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
++
++namespace script_blocker {
++
++// static
++ScriptBlockerService* ScriptBlockerServiceFactory::GetForProfile(
++    Profile* profile) {
++  return static_cast<ScriptBlockerService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
++}
++
++// static
++ScriptBlockerServiceFactory* ScriptBlockerServiceFactory::GetInstance() {
++  static base::NoDestructor<ScriptBlockerServiceFactory> instance;
++  return instance.get();
++}
++
++ScriptBlockerServiceFactory::ScriptBlockerServiceFactory()
++    : ProfileKeyedServiceFactory(
++          "ScriptBlockerService",
++          ProfileSelections::BuildForRegularAndIncognito()) {}
++
++ScriptBlockerServiceFactory::~ScriptBlockerServiceFactory() = default;
++
++std::unique_ptr<KeyedService>
++ScriptBlockerServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  Profile* profile = Profile::FromBrowserContext(context);
++  if (profile->IsOffTheRecord()) {
++    ScriptBlockerService* parent =
++        GetForProfile(profile->GetOriginalProfile());
++    if (parent) {
++      return std::make_unique<ScriptBlockerService>(/*prefs=*/nullptr, parent);
++    }
++  }
++  return std::make_unique<ScriptBlockerService>(profile->GetPrefs(),
++                                                /*parent=*/nullptr);
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_service_factory.h b/chrome/browser/sechromium/script_blocker/script_blocker_service_factory.h
+new file mode 100644
+index 0000000..e039346
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_service_factory.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_SERVICE_FACTORY_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_SERVICE_FACTORY_H_
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++class Profile;
++
++namespace script_blocker {
++
++class ScriptBlockerService;
++
++// Regular and incognito profiles each get a service; the incognito one
++// layers its temporary rules over the original profile's policy.
++class ScriptBlockerServiceFactory : public ProfileKeyedServiceFactory {
++ public:
++  static ScriptBlockerService* GetForProfile(Profile* profile);
++  static ScriptBlockerServiceFactory* GetInstance();
++
++  ScriptBlockerServiceFactory(const ScriptBlockerServiceFactory&) = delete;
++  ScriptBlockerServiceFactory& operator=(const ScriptBlockerServiceFactory&) =
++      delete;
++
++ private:
++  friend base::NoDestructor<ScriptBlockerServiceFactory>;
++
++  ScriptBlockerServiceFactory();
++  ~ScriptBlockerServiceFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++};
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_SERVICE_FACTORY_H_
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.cc b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.cc
+new file mode 100644
+index 0000000..3446a14
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.cc
+@@ -0,0 +1,358 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/string_util.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
++#include "content/public/browser/render_frame_host.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "net/base/ip_address.h"
++#include "net/base/isolation_info.h"
++#include "net/base/net_errors.h"
++#include "net/url_request/redirect_info.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/url_loader_completion_status.h"
++#include "services/network/public/cpp/url_loader_factory_builder.h"
++#include "services/network/public/mojom/early_hints.mojom.h"
++#include "services/network/public/mojom/fetch_api.mojom-shared.h"
++#include "services/network/public/mojom/url_loader.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "url/origin.h"
++
++namespace script_blocker {
++
++namespace {
++
++using network::mojom::RequestDestination;
++
++// Everything needed to judge a request and the redirects it follows.
++struct RequestCheck {
++  base::WeakPtr<ScriptBlockerService> service;
++  content::GlobalRenderFrameHostId frame_id;
++  GURL top_url;
++  std::optional<Capability> capability;
++  // Set for top-level navigations started by a page: the page's URL, for
++  // the local network check.
++  GURL navigation_initiator;
++};
++
++// Whether |url| may be loaded. Records the decision for the page's UI.
++bool Check(const RequestCheck& check, const GURL& url) {
++  ScriptBlockerService* service = check.service.get();
++  if (!service || !service->policy().enforced) {
++    return true;
++  }
++  content::RenderFrameHost* frame =
++      content::RenderFrameHost::FromID(check.frame_id);
++
++  if (check.navigation_initiator.is_valid() && IsLocalNetworkUrl(url) &&
++      !IsLocalNetworkUrl(check.navigation_initiator)) {
++    // A page from the internet sends the top-level document into the local
++    // network (e.g. a link or form to the router). The page needs "lan".
++    bool allowed = HasCapability(
++        service->GetCapabilities(check.navigation_initiator,
++                                 check.navigation_initiator),
++        Capability::kLan);
++    if (!allowed) {
++      ScriptBlockerPageData::Record(frame, check.navigation_initiator,
++                                    Capability::kLan, /*allowed=*/false,
++                                    /*is_document=*/false);
++      return false;
++    }
++  }
++
++  if (!check.capability) {
++    return true;
++  }
++  if (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIsWSOrWSS()) {
++    // data:, blob: and similar resources belong to their creator, which was
++    // already allowed to run.
++    return true;
++  }
++  bool allowed = HasCapability(service->GetCapabilities(url, check.top_url),
++                               *check.capability);
++  ScriptBlockerPageData::Record(frame, url, *check.capability, allowed,
++                                /*is_document=*/false);
++  return allowed;
++}
++
++}  // namespace
++
++std::optional<Capability> CapabilityForRequest(
++    const network::ResourceRequest& request) {
++  switch (request.destination) {
++    case RequestDestination::kScript:
++    case RequestDestination::kWorker:
++    case RequestDestination::kSharedWorker:
++    case RequestDestination::kServiceWorker:
++    case RequestDestination::kAudioWorklet:
++    case RequestDestination::kPaintWorklet:
++    case RequestDestination::kXslt:
++    case RequestDestination::kJson:
++    case RequestDestination::kSpeculationRules:
++      return Capability::kScript;
++    case RequestDestination::kIframe:
++    case RequestDestination::kFrame:
++    case RequestDestination::kFencedframe:
++      return Capability::kFrame;
++    case RequestDestination::kObject:
++    case RequestDestination::kEmbed:
++      return Capability::kObject;
++    case RequestDestination::kAudio:
++    case RequestDestination::kVideo:
++    case RequestDestination::kTrack:
++      return Capability::kMedia;
++    case RequestDestination::kFont:
++      return Capability::kFont;
++    case RequestDestination::kEmpty:
++      return request.keepalive ? Capability::kPing : Capability::kFetch;
++    case RequestDestination::kReport:
++      return Capability::kPing;
++    case RequestDestination::kDocument:
++    case RequestDestination::kImage:
++    case RequestDestination::kStyle:
++      return std::nullopt;
++    case RequestDestination::kManifest:
++    case RequestDestination::kWebBundle:
++    case RequestDestination::kWebIdentity:
++    case RequestDestination::kCompressionDictionary:
++    case RequestDestination::kEmailVerification:
++    case RequestDestination::kText:
++      return Capability::kOther;
++  }
++  return Capability::kOther;
++}
++
++bool IsLocalNetworkUrl(const GURL& url) {
++  if (!url.is_valid() || !url.has_host()) {
++    return false;
++  }
++  std::string_view host = url.HostNoBracketsPiece();
++  if (std::optional<net::IPAddress> address =
++          net::IPAddress::FromIPLiteral(host)) {
++    return !address->IsPubliclyRoutable();
++  }
++  std::string lower = base::ToLowerASCII(host);
++  while (!lower.empty() && lower.back() == '.') {
++    lower.pop_back();
++  }
++  return lower == "localhost" || lower.ends_with(".localhost") ||
++         lower.ends_with(".local");
++}
++
++// Relays one request between the client and the next factory, re-checking
++// every redirect target.
++class ScriptBlockerURLLoaderFactory::Request
++    : public network::mojom::URLLoader,
++      public network::mojom::URLLoaderClient {
++ public:
++  Request(RequestCheck check,
++          mojo::PendingReceiver<network::mojom::URLLoader> loader_receiver,
++          mojo::PendingRemote<network::mojom::URLLoaderClient> client)
++      : check_(std::move(check)),
++        loader_receiver_(this, std::move(loader_receiver)),
++        client_(std::move(client)) {}
++
++  Request(const Request&) = delete;
++  Request& operator=(const Request&) = delete;
++  ~Request() override = default;
++
++  void Start(network::mojom::URLLoaderFactory* target_factory,
++             int32_t request_id,
++             uint32_t options,
++             const network::ResourceRequest& request,
++             const net::MutableNetworkTrafficAnnotationTag& annotation) {
++    target_factory->CreateLoaderAndStart(
++        target_loader_.BindNewPipeAndPassReceiver(), request_id, options,
++        request, client_receiver_.BindNewPipeAndPassRemote(), annotation);
++    loader_receiver_.set_disconnect_handler(
++        base::BindOnce(&Request::Destroy, base::Unretained(this)));
++    client_receiver_.set_disconnect_handler(
++        base::BindOnce(&Request::OnTargetDisconnected, base::Unretained(this)));
++    target_loader_.set_disconnect_handler(
++        base::BindOnce(&Request::OnTargetDisconnected, base::Unretained(this)));
++  }
++
++  // network::mojom::URLLoader:
++  void FollowRedirect(
++      network::HttpRequestHeadersUpdateParams headers_update_params,
++      const std::optional<GURL>& new_url) override {
++    target_loader_->FollowRedirect(std::move(headers_update_params), new_url);
++  }
++  void SetPriority(net::RequestPriority priority,
++                   int32_t intra_priority_value) override {
++    target_loader_->SetPriority(priority, intra_priority_value);
++  }
++
++  // network::mojom::URLLoaderClient:
++  void OnReceiveEarlyHints(network::mojom::EarlyHintsPtr early_hints) override {
++    client_->OnReceiveEarlyHints(std::move(early_hints));
++  }
++  void OnReceiveResponse(
++      network::mojom::URLResponseHeadPtr head,
++      mojo::ScopedDataPipeConsumerHandle body,
++      std::optional<mojo_base::BigBuffer> cached_metadata) override {
++    client_->OnReceiveResponse(std::move(head), std::move(body),
++                               std::move(cached_metadata));
++  }
++  void OnReceiveRedirect(const net::RedirectInfo& redirect_info,
++                         network::mojom::URLResponseHeadPtr head) override {
++    if (!Check(check_, redirect_info.new_url)) {
++      client_->OnComplete(
++          network::URLLoaderCompletionStatus(net::ERR_BLOCKED_BY_CLIENT));
++      Destroy();
++      return;
++    }
++    client_->OnReceiveRedirect(redirect_info, std::move(head));
++  }
++  void OnUploadProgress(int64_t current_position,
++                        int64_t total_size,
++                        OnUploadProgressCallback callback) override {
++    client_->OnUploadProgress(current_position, total_size,
++                              std::move(callback));
++  }
++  void OnTransferSizeUpdated(int32_t transfer_size_diff) override {
++    client_->OnTransferSizeUpdated(transfer_size_diff);
++  }
++  void OnComplete(const network::URLLoaderCompletionStatus& status) override {
++    client_->OnComplete(status);
++    completed_ = true;
++  }
++
++ private:
++  void OnTargetDisconnected() {
++    if (!completed_) {
++      client_->OnComplete(
++          network::URLLoaderCompletionStatus(net::ERR_ABORTED));
++    }
++    Destroy();
++  }
++
++  void Destroy() { delete this; }
++
++  const RequestCheck check_;
++  bool completed_ = false;
++  mojo::Receiver<network::mojom::URLLoader> loader_receiver_;
++  mojo::Remote<network::mojom::URLLoaderClient> client_;
++  mojo::Receiver<network::mojom::URLLoaderClient> client_receiver_{this};
++  mojo::Remote<network::mojom::URLLoader> target_loader_;
++};
++
++// static
++void ScriptBlockerURLLoaderFactory::MaybeProxy(
++    content::BrowserContext* browser_context,
++    content::RenderFrameHost* frame,
++    content::ContentBrowserClient::URLLoaderFactoryType type,
++    const net::IsolationInfo& isolation_info,
++    network::URLLoaderFactoryBuilder& factory_builder) {
++  using Type = content::ContentBrowserClient::URLLoaderFactoryType;
++  if (type == Type::kDownload || type == Type::kDevTools) {
++    return;
++  }
++  ScriptBlockerService* service = ScriptBlockerService::Get(browser_context);
++  if (!service || !service->policy().enforced) {
++    return;
++  }
++  GURL top_url;
++  if (isolation_info.top_frame_origin() &&
++      !isolation_info.top_frame_origin()->opaque()) {
++    top_url = isolation_info.top_frame_origin()->GetURL();
++  } else if (frame) {
++    top_url = ScriptBlockerService::TopUrlForFrame(frame);
++  }
++  auto [loader_receiver, target_factory] = factory_builder.Append();
++  base::MakeSelfDeleting<ScriptBlockerURLLoaderFactory>(
++      std::move(loader_receiver), std::move(target_factory),
++      service->GetWeakPtr(),
++      frame ? frame->GetGlobalId() : content::GlobalRenderFrameHostId(),
++      std::move(top_url), type == Type::kNavigation);
++}
++
++ScriptBlockerURLLoaderFactory::ScriptBlockerURLLoaderFactory(
++    mojo::PendingReceiver<network::mojom::URLLoaderFactory> loader_receiver,
++    mojo::PendingRemote<network::mojom::URLLoaderFactory> target_factory,
++    base::WeakPtr<ScriptBlockerService> service,
++    content::GlobalRenderFrameHostId frame_id,
++    GURL top_url,
++    bool is_navigation,
++    base::SelfDeletingPassKey pass_key)
++    : network::SelfDeletingURLLoaderFactory(std::move(loader_receiver),
++                                            pass_key),
++      service_(std::move(service)),
++      frame_id_(frame_id),
++      top_url_(std::move(top_url)),
++      is_navigation_(is_navigation) {
++  target_factory_.Bind(std::move(target_factory));
++  target_factory_.set_disconnect_handler(
++      base::BindOnce(&ScriptBlockerURLLoaderFactory::OnTargetFactoryError,
++                     base::Unretained(this)));
++}
++
++ScriptBlockerURLLoaderFactory::~ScriptBlockerURLLoaderFactory() = default;
++
++void ScriptBlockerURLLoaderFactory::CreateLoaderAndStart(
++    mojo::PendingReceiver<network::mojom::URLLoader> loader_receiver,
++    int32_t request_id,
++    uint32_t options,
++    const network::ResourceRequest& request,
++    mojo::PendingRemote<network::mojom::URLLoaderClient> client,
++    const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
++  RequestCheck check;
++  check.service = service_;
++  check.frame_id = frame_id_;
++  check.top_url = TopUrlForRequest(request);
++  check.capability = CapabilityForRequest(request);
++  if (is_navigation_ && request.is_outermost_main_frame &&
++      request.request_initiator && !request.request_initiator->opaque()) {
++    check.navigation_initiator = request.request_initiator->GetURL();
++  }
++
++  const bool needs_checks =
++      check.capability.has_value() || check.navigation_initiator.is_valid();
++  if (!needs_checks) {
++    target_factory_->CreateLoaderAndStart(
++        std::move(loader_receiver), request_id, options, request,
++        std::move(client), traffic_annotation);
++    return;
++  }
++  if (!Check(check, request.url)) {
++    mojo::Remote<network::mojom::URLLoaderClient>(std::move(client))
++        ->OnComplete(
++            network::URLLoaderCompletionStatus(net::ERR_BLOCKED_BY_CLIENT));
++    return;
++  }
++  auto* relay = new Request(std::move(check), std::move(loader_receiver),
++                            std::move(client));
++  relay->Start(target_factory_.get(), request_id, options, request,
++               traffic_annotation);
++}
++
++GURL ScriptBlockerURLLoaderFactory::TopUrlForRequest(
++    const network::ResourceRequest& request) const {
++  if (request.trusted_params) {
++    const std::optional<url::Origin>& top =
++        request.trusted_params->isolation_info.top_frame_origin();
++    if (top && !top->opaque()) {
++      return top->GetURL();
++    }
++  }
++  if (top_url_.is_valid()) {
++    return top_url_;
++  }
++  if (request.is_outermost_main_frame) {
++    return request.url;
++  }
++  return GURL();
++}
++
++void ScriptBlockerURLLoaderFactory::OnTargetFactoryError() {
++  DisconnectReceiversAndDestroy();
++}
++
++}  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h
+new file mode 100644
+index 0000000..b91187e
+--- /dev/null
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h
+@@ -0,0 +1,99 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_URL_LOADER_FACTORY_H_
++#define CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_URL_LOADER_FACTORY_H_
++
++#include <optional>
++
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/sechromium/script_blocker/capability.h"
++#include "content/public/browser/content_browser_client.h"
++#include "content/public/browser/global_routing_id.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "services/network/public/cpp/self_deleting_url_loader_factory.h"
++#include "url/gurl.h"
++
++namespace content {
++class BrowserContext;
++class RenderFrameHost;
++}  // namespace content
++
++namespace net {
++class IsolationInfo;
++}
++
++namespace network {
++class URLLoaderFactoryBuilder;
++struct ResourceRequest;
++}  // namespace network
++
++namespace script_blocker {
++
++class ScriptBlockerService;
++
++// The capability a request needs from its target, or std::nullopt for
++// requests the Script Blocker does not check (documents, images, styles).
++std::optional<Capability> CapabilityForRequest(
++    const network::ResourceRequest& request);
++
++// Whether |url| points into the local network by its name or address
++// (loopback and private IP literals, localhost and .local names).
++bool IsLocalNetworkUrl(const GURL& url);
++
++// Sits in front of the network for documents, workers and navigations of a
++// profile and fails requests (and redirects) to sites that lack the needed
++// capability with net::ERR_BLOCKED_BY_CLIENT. Runs on the UI thread.
++class ScriptBlockerURLLoaderFactory
++    : public network::SelfDeletingURLLoaderFactory {
++ public:
++  // Installs the proxy in |factory_builder| if the profile has a Script
++  // Blocker that is enforced.
++  static void MaybeProxy(
++      content::BrowserContext* browser_context,
++      content::RenderFrameHost* frame,
++      content::ContentBrowserClient::URLLoaderFactoryType type,
++      const net::IsolationInfo& isolation_info,
++      network::URLLoaderFactoryBuilder& factory_builder);
++
++  ScriptBlockerURLLoaderFactory(
++      mojo::PendingReceiver<network::mojom::URLLoaderFactory> loader_receiver,
++      mojo::PendingRemote<network::mojom::URLLoaderFactory> target_factory,
++      base::WeakPtr<ScriptBlockerService> service,
++      content::GlobalRenderFrameHostId frame_id,
++      GURL top_url,
++      bool is_navigation,
++      base::SelfDeletingPassKey pass_key);
++  ScriptBlockerURLLoaderFactory(const ScriptBlockerURLLoaderFactory&) = delete;
++  ScriptBlockerURLLoaderFactory& operator=(
++      const ScriptBlockerURLLoaderFactory&) = delete;
++
++  // network::mojom::URLLoaderFactory:
++  void CreateLoaderAndStart(
++      mojo::PendingReceiver<network::mojom::URLLoader> loader_receiver,
++      int32_t request_id,
++      uint32_t options,
++      const network::ResourceRequest& request,
++      mojo::PendingRemote<network::mojom::URLLoaderClient> client,
++      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation)
++      override;
++
++ private:
++  class Request;
++
++  ~ScriptBlockerURLLoaderFactory() override;
++
++  GURL TopUrlForRequest(const network::ResourceRequest& request) const;
++  void OnTargetFactoryError();
++
++  mojo::Remote<network::mojom::URLLoaderFactory> target_factory_;
++  base::WeakPtr<ScriptBlockerService> service_;
++  const content::GlobalRenderFrameHostId frame_id_;
++  const GURL top_url_;
++  const bool is_navigation_;
++};
++
++}  // namespace script_blocker
++
++#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_URL_LOADER_FACTORY_H_
+diff --git a/components/content_settings/browser/page_specific_content_settings.cc b/components/content_settings/browser/page_specific_content_settings.cc
+index 53a0a66..0ca0a34 100644
+--- a/components/content_settings/browser/page_specific_content_settings.cc
++++ b/components/content_settings/browser/page_specific_content_settings.cc
+@@ -493,6 +493,8 @@ void WebContentsHandler::ReadyToCommitNavigation(
+                               ContentSettingsType::CONTROLLED_FRAME) ==
+       CONTENT_SETTING_ALLOW;
+ #endif
++  delegate()->UpdateRendererContentSettings(navigation_handle,
++                                            *content_settings);
+ 
+   navigation_handle->SetContentSettings(std::move(content_settings));
+ }
+diff --git a/components/content_settings/browser/page_specific_content_settings.h b/components/content_settings/browser/page_specific_content_settings.h
+index 982db0e..865cf73 100644
+--- a/components/content_settings/browser/page_specific_content_settings.h
++++ b/components/content_settings/browser/page_specific_content_settings.h
+@@ -38,9 +38,13 @@
+ 
+ namespace blink {
+ class StorageKey;
++namespace mojom {
++class RendererContentSettings;
++}  // namespace mojom
+ }  // namespace blink
+ 
+ namespace content {
++class NavigationHandle;
+ class WebContents;
+ class WebContentsObserver;
+ }  // namespace content
+@@ -193,6 +197,12 @@ class PageSpecificContentSettings
+     // JavaScript.
+     virtual bool IsFrameAllowlistedForJavaScript(
+         content::RenderFrameHost* render_frame_host) = 0;
++
++    // Sechromium: lets the embedder restrict the per-document settings that
++    // are sent to the renderer with a navigation commit.
++    virtual void UpdateRendererContentSettings(
++        content::NavigationHandle* navigation_handle,
++        blink::mojom::RendererContentSettings& settings) {}
+   };
+ 
+   // Classes that want to be notified about site data events must implement
