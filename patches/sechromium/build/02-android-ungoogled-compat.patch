@@ -26,6 +26,155 @@ available, or an API whose signature an ungoogled patch changed:
   read these prefs and the Android token service requires credential loading
   to have started. Register the prefs the Android UI reads (sign-in stays
   disallowed) and start credential loading, which only reads local state.
+- Sync: ungoogled-chromium builds no SyncService (and so no
+  UnifiedConsentService). Handle the missing service in the recent tabs page,
+  the bookmarks sign-in promo, the tab group dialog and tab groups pane, and
+  the "Make searches and browsing better" setting.
+diff --git a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinator.java b/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinator.java
+index c7a4e36..2dcdac8 100644
+--- a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinator.java
++++ b/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinator.java
+@@ -4,7 +4,6 @@
+ 
+ package org.chromium.chrome.browser.tasks.tab_management;
+ 
+-import static org.chromium.build.NullUtil.assumeNonNull;
+ import static org.chromium.chrome.browser.tasks.tab_management.TabGroupListProperties.ENABLE_CONTAINMENT;
+ import static org.chromium.chrome.browser.tasks.tab_management.TabGroupListProperties.ON_IS_SCROLLED_CHANGED;
+ 
+@@ -162,8 +161,8 @@ public class TabGroupListCoordinator {
+ 
+         ActionConfirmationManager actionConfirmationManager =
+                 new ActionConfirmationManager(profile, context, modalDialogManager);
+-        SyncService syncService = SyncServiceFactory.getForProfile(profile);
+-        assumeNonNull(syncService);
++        // Null when sync is unavailable (ungoogled-chromium builds no SyncService).
++        @Nullable SyncService syncService = SyncServiceFactory.getForProfile(profile);
+ 
+         TabGroupRemovedMessageMediator tabGroupRemovedMessageMediator =
+                 new TabGroupRemovedMessageMediator(context, messagingBackendService, modelList);
+diff --git a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListMediator.java b/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListMediator.java
+index ce823bd..fa210ef 100644
+--- a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListMediator.java
++++ b/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListMediator.java
+@@ -70,7 +70,8 @@ public class TabGroupListMediator {
+     private final PaneManager mPaneManager;
+     private final TabGroupUiActionHandler mTabGroupUiActionHandler;
+     private final ActionConfirmationManager mActionConfirmationManager;
+-    private final SyncService mSyncService;
++    // Null when sync is unavailable (ungoogled-chromium builds no SyncService).
++    private final @Nullable SyncService mSyncService;
+     private final CallbackController mCallbackController = new CallbackController();
+     private final MessagingBackendService mMessagingBackendService;
+     private final PendingRunnable mPendingRefresh =
+@@ -136,7 +137,10 @@ public class TabGroupListMediator {
+                 @Override
+                 public void syncStateChanged() {
+                     boolean enabled =
+-                            mSyncService.getActiveDataTypes().contains(DataType.SAVED_TAB_GROUP);
++                            mSyncService != null
++                                    && mSyncService
++                                            .getActiveDataTypes()
++                                            .contains(DataType.SAVED_TAB_GROUP);
+                     mPropertyModel.set(TabGroupListProperties.SYNC_ENABLED, enabled);
+                     if (!enabled) {
+                         // When sign out happens, we need to clear the message cards. There is no
+@@ -220,7 +224,7 @@ public class TabGroupListMediator {
+             PaneManager paneManager,
+             TabGroupUiActionHandler tabGroupUiActionHandler,
+             ActionConfirmationManager actionConfirmationManager,
+-            SyncService syncService,
++            @Nullable SyncService syncService,
+             boolean enableContainment,
+             DataSharingTabManager dataSharingTabManager,
+             TabGroupRemovedMessageMediator tabGroupRemovedMessageMediator,
+@@ -248,7 +252,9 @@ public class TabGroupListMediator {
+             mTabGroupSyncService.addObserver(mTabGroupSyncObserver);
+         }
+         mDataSharingService.addObserver(mDataSharingObserver);
+-        mSyncService.addSyncStateChangedListener(mSyncStateChangeListener);
++        if (mSyncService != null) {
++            mSyncService.addSyncStateChangedListener(mSyncStateChangeListener);
++        }
+         mMessagingBackendService.addPersistentMessageObserver(mPersistentMessageObserver);
+         mContext.registerComponentCallbacks(mComponentsCallbacks);
+ 
+@@ -264,7 +270,9 @@ public class TabGroupListMediator {
+             mTabGroupSyncService.removeObserver(mTabGroupSyncObserver);
+         }
+         mDataSharingService.removeObserver(mDataSharingObserver);
+-        mSyncService.removeSyncStateChangedListener(mSyncStateChangeListener);
++        if (mSyncService != null) {
++            mSyncService.removeSyncStateChangedListener(mSyncStateChangeListener);
++        }
+         mCallbackController.destroy();
+         mMessagingBackendService.removePersistentMessageObserver(mPersistentMessageObserver);
+         mContext.unregisterComponentCallbacks(mComponentsCallbacks);
+diff --git a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupVisualDataDialogManager.java b/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupVisualDataDialogManager.java
+index 36c1658..843a8c7 100644
+--- a/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupVisualDataDialogManager.java
++++ b/chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupVisualDataDialogManager.java
+@@ -322,9 +322,13 @@ public class TabGroupVisualDataDialogManager {
+                             FeatureConstants.TAB_GROUP_CREATION_DIALOG_SYNC_TEXT_FEATURE)) {
+                 mTracker = tracker;
+                 descriptionView.setVisibility(View.VISIBLE);
+-                SyncService syncService = assumeNonNull(SyncServiceFactory.getForProfile(profile));
++                // SyncService is null in this build (sync disabled).
++                SyncService syncService = SyncServiceFactory.getForProfile(profile);
+                 boolean syncingTabGroups =
+-                        syncService.getActiveDataTypes().contains(DataType.SAVED_TAB_GROUP);
++                        syncService != null
++                                && syncService
++                                        .getActiveDataTypes()
++                                        .contains(DataType.SAVED_TAB_GROUP);
+ 
+                 // Set description text based on if sync is enabled.
+                 final @StringRes int descriptionId =
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/recent_tabs/RecentTabsManager.java b/chrome/android/java/src/org/chromium/chrome/browser/recent_tabs/RecentTabsManager.java
+index 6ac5001..bb8bb05 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/recent_tabs/RecentTabsManager.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/recent_tabs/RecentTabsManager.java
+@@ -75,7 +75,8 @@ public class RecentTabsManager
+     private boolean mIsDestroyed;
+ 
+     private final ProfileDataCache mProfileDataCache;
+-    private final SyncService mSyncService;
++    // Null when sync is unavailable (ungoogled-chromium builds no SyncService).
++    private final @Nullable SyncService mSyncService;
+     private final RecentlyClosedEntriesManager mRecentlyClosedEntriesManager;
+ 
+     /**
+@@ -141,7 +142,7 @@ public class RecentTabsManager
+                                 profile,
+                                 SigninAndHistorySyncActivityLauncherImpl.get(),
+                                 this::updatePromoState));
+-        mSyncService = assumeNonNull(SyncServiceFactory.getForProfile(mProfile));
++        mSyncService = SyncServiceFactory.getForProfile(mProfile);
+ 
+         mRecentlyClosedEntriesManager.setEntriesUpdatedCallback(this::updateRecentlyClosedEntries);
+         mRecentlyClosedEntriesManager.updateRecentlyClosedEntries();
+@@ -150,7 +151,9 @@ public class RecentTabsManager
+         updateForeignSessions();
+         mForeignSessionHelper.triggerSessionSync();
+ 
+-        mSyncService.addSyncStateChangedListener(this);
++        if (mSyncService != null) {
++            mSyncService.addSyncStateChangedListener(this);
++        }
+         mSignInManager.addSignInStateObserver(this);
+         mProfileDataCache.addObserver(this);
+         AccountManagerFacadeProvider.getInstance().addObserver(this);
+@@ -196,7 +199,9 @@ public class RecentTabsManager
+         recordEntries("Bulk", mBulkSessionIdsRestored);
+         recordEntries("Window", mWindowInstanceIdsRestored);
+ 
+-        mSyncService.removeSyncStateChangedListener(this);
++        if (mSyncService != null) {
++            mSyncService.removeSyncStateChangedListener(this);
++        }
+         if (mSigninPromoCoordinator != null) {
+             mSigninPromoCoordinator.destroy();
+         }
 diff --git a/chrome/browser/android/rlz/rlz_ping_handler.cc b/chrome/browser/android/rlz/rlz_ping_handler.cc
 index d00cead..f71c4ff 100644
 --- a/chrome/browser/android/rlz/rlz_ping_handler.cc
@@ -636,6 +785,23 @@ index 9923e72..883158d 100644
  }
  
  static bool JNI_SafeBrowsingBridge_IsHashRealTimeLookupEligibleInSession() {
+diff --git a/chrome/browser/signin/android/unified_consent_service_bridge.cc b/chrome/browser/signin/android/unified_consent_service_bridge.cc
+index a1c3599..b204979 100644
+--- a/chrome/browser/signin/android/unified_consent_service_bridge.cc
++++ b/chrome/browser/signin/android/unified_consent_service_bridge.cc
+@@ -40,7 +40,11 @@ JNI_UnifiedConsentServiceBridge_SetUrlKeyedAnonymizedDataCollectionEnabled(
+     const bool enabled) {
+   auto* unifiedConsentService =
+       UnifiedConsentServiceFactory::GetForProfile(profile);
+-  CHECK(unifiedConsentService, base::NotFatalUntil::M162);
++  // No UnifiedConsentService without a SyncService (none is built here);
++  // leave URL-keyed anonymized data collection unchanged (off).
++  if (!unifiedConsentService) {
++    return;
++  }
+   unifiedConsentService->SetUrlKeyedAnonymizedDataCollectionEnabled(enabled);
+ }
+ 
 diff --git a/chrome/browser/tips/features/BUILD.gn b/chrome/browser/tips/features/BUILD.gn
 index 5d484c9..c98d98d 100644
 --- a/chrome/browser/tips/features/BUILD.gn
@@ -824,6 +990,22 @@ index 79f951e..514a199 100644
  }
  
  }  // namespace safe_browsing
+diff --git a/chrome/browser/ui/android/signin/java/src/org/chromium/chrome/browser/ui/signin/signin_promo/BookmarkSigninPromoDelegate.java b/chrome/browser/ui/android/signin/java/src/org/chromium/chrome/browser/ui/signin/signin_promo/BookmarkSigninPromoDelegate.java
+index 5e82249..98da47e 100644
+--- a/chrome/browser/ui/android/signin/java/src/org/chromium/chrome/browser/ui/signin/signin_promo/BookmarkSigninPromoDelegate.java
++++ b/chrome/browser/ui/android/signin/java/src/org/chromium/chrome/browser/ui/signin/signin_promo/BookmarkSigninPromoDelegate.java
+@@ -222,7 +222,10 @@ public class BookmarkSigninPromoDelegate extends SigninPromoDelegate {
+ 
+     private boolean canManuallyEnableSyncTypes() {
+         SyncService syncService = SyncServiceFactory.getForProfile(mProfile);
+-        assumeNonNull(syncService);
++        // Null when sync is unavailable (ungoogled-chromium builds no SyncService).
++        if (syncService == null) {
++            return false;
++        }
+ 
+         for (@UserSelectableType
+         int type : Set.of(UserSelectableType.BOOKMARKS, UserSelectableType.READING_LIST)) {
 diff --git a/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc b/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc
 index f7256d6..7fc3355 100644
 --- a/components/enterprise/connectors/core/cloud_content_scanning/cloud_binary_upload_service_base.cc
