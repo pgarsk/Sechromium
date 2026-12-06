@@ -1,0 +1,297 @@
+Sechromium privacy, part 11: uniform client hints, deviceMemory and system info.
+
+ungoogled-chromium's ReducedSystemInfo (enabled by default) used to force
+low-entropy-only client hints, so getHighEntropyValues() and the
+Sec-CH-UA-* high-entropy headers carried empty values (no full version list,
+no platform version, no form factors). That combination is rarer than real
+values. With this patch, under ReducedSystemInfo:
+
+- embedder_support::GetUserAgentMetadata(), the single source of UA client
+  hints for frames, workers, navigation and subresource headers, again fills
+  the high-entropy hints. The full version list and full version keep the
+  real release version (identical for every installation of a release).
+  The device model is always empty and, on Android, the platform version is
+  "10.0.0", matching the frozen "Android 10; K" token of the reduced
+  User-Agent string. Desktop and XR form factors that report as Linux keep
+  their empty platform version.
+- ApproximatedDeviceMemory::GetApproximatedDeviceMemory() returns 8, so
+  navigator.deviceMemory (windows and workers) and the Device-Memory and
+  Sec-CH-Device-Memory request headers (browser and renderer side) report
+  the same valid bucket on every device. 8 is the Android maximum and the
+  value every device with 8 GB of RAM or more already reports.
+- performance.memory.jsHeapSizeLimit, which V8 derives from the amount of
+  physical memory, reports the default heap limit of a device with 8 GiB of
+  RAM, consistent with navigator.deviceMemory. The actual heap limit of the
+  renderer is unchanged.
+- navigator.cpuPerformance is derived from the value that
+  navigator.hardwareConcurrency reports to the same context (constant or
+  per-site noise, see part 7), using the core-count buckets of
+  content::cpu_performance, instead of from the CPU model.
+
+Independently of ReducedSystemInfo:
+
+- The upstream runtime feature NetInfoConstantType is marked stable, so
+  NetworkInformation.type reports "unknown" and downlinkMax Infinity
+  instead of Wi-Fi/cellular and the radio technology; changes of the real
+  connection type no longer fire typechange events. It can be disabled with
+  chrome://flags#netinfo-constant-type.
+- With SpoofWebGLInfo (enabled by default), GPUAdapterInfo.vendor and
+  architecture of WebGPU adapters are empty, like the unmasked WebGL vendor
+  and renderer. The WebGPU developer-features path is unchanged.
+
+The descriptions of chrome://flags#reduced-system-info and
+chrome://flags#spoof-webgl-info are updated accordingly. Turning
+ReducedSystemInfo off restores the real model, OS version, device memory
+and CPU performance tier.
+
+diff --git a/chrome/browser/sechromium_flag_entries.h b/chrome/browser/sechromium_flag_entries.h
+index 656aaa2..be75b5d 100644
+--- a/chrome/browser/sechromium_flag_entries.h
++++ b/chrome/browser/sechromium_flag_entries.h
+@@ -55,4 +55,10 @@
+      "keeps its language. Sechromium flag.",
+      kOsAll,
+      FEATURE_VALUE_TYPE(blink::features::kFingerprintingLanguageEnUs)},
++    {"netinfo-constant-type",
++     "Hide the connection type from websites",
++     "navigator.connection.type always reports \"unknown\" and downlinkMax "
++     "reports Infinity, so websites cannot tell Wi-Fi from mobile data or "
++     "see the radio technology. Sechromium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kNetInfoConstantType)},
+ #endif  // CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_
+diff --git a/chrome/browser/ungoogled_flag_entries.h b/chrome/browser/ungoogled_flag_entries.h
+index 956eab4..1760de2 100644
+--- a/chrome/browser/ungoogled_flag_entries.h
++++ b/chrome/browser/ungoogled_flag_entries.h
+@@ -122,7 +122,7 @@
+      kOsAll, FEATURE_VALUE_TYPE(network::features::kMinimalReferrers)},
+     {"reduced-system-info",
+      "Reduced System Info",
+-     "Reduces the amount of system information obatainable through headers and javascript, also causes hardwareConcurrency to respond with two cores. ungoogled-chromium flag.",
++     "Reduces the amount of system information obtainable through headers and JavaScript: User-Agent client hints report no device model and Android version 10, navigator.deviceMemory and the Device-Memory headers report 8, navigator.cpuPerformance follows navigator.hardwareConcurrency, and hardwareConcurrency reports two cores unless its fingerprint deception is enabled. ungoogled-chromium flag, extended by Sechromium.",
+      kOsAll, FEATURE_VALUE_TYPE(blink::features::kReducedSystemInfo)},
+     {"remove-client-hints",
+      "Remove Client Hints",
+@@ -134,7 +134,7 @@
+      kOsAll, FEATURE_VALUE_TYPE(features::kCertificateTransparencyAskBeforeEnabling)},
+     {"spoof-webgl-info",
+      "Spoof WebGL Info",
+-     "Return generic values for WebGLDebugRendererInfo to remove a potential data leak while preventing potential website breakage. ungoogled-chromium flag.",
++     "Return generic values for WebGLDebugRendererInfo to remove a potential data leak while preventing potential website breakage. Also hides the vendor and architecture of WebGPU adapters. ungoogled-chromium flag, extended by Sechromium.",
+      kOsAll, FEATURE_WITH_PARAMS_VALUE_TYPE(blink::features::kSpoofWebGLInfo, kSpoofWebGLChoices, "SpoofWebGLInfo")},
+     {"increase-incognito-storage-quota",
+      "Increases the storage quota for Incognito and Guest profiles",
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 5606089..fc61c62 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -635,8 +635,6 @@ std::string GetPlatformForUAMetadata() {
+ }
+ 
+ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+-  if (base::FeatureList::IsEnabled(blink::features::kReducedSystemInfo))
+-    only_low_entropy_ch = true;
+   blink::UserAgentMetadata metadata;
+ 
+   // Low entropy client hints.
+@@ -672,6 +670,20 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   metadata.bitness = GetCpuBitness();
+   metadata.wow64 = IsWoW64();
+   metadata.platform_version = GetPlatformVersion();
++
++  // With ReducedSystemInfo, the high-entropy hints carry neither the device
++  // model nor the real OS version. They are still sent with plausible values,
++  // because empty values for every hint are rarer than real ones.
++  if (base::FeatureList::IsEnabled(blink::features::kReducedSystemInfo)) {
++    metadata.model = std::string();
++#if BUILDFLAG(IS_ANDROID)
++    // Matches the frozen "Android 10" token of the reduced User-Agent string.
++    // Desktop and XR form factors that report as Linux keep the empty value.
++    if (!metadata.platform_version.empty()) {
++      metadata.platform_version = "10.0.0";
++    }
++#endif
++  }
+   return metadata;
+ }
+ 
+diff --git a/third_party/blink/common/device_memory/approximated_device_memory.cc b/third_party/blink/common/device_memory/approximated_device_memory.cc
+index 7fd53eb..6435313 100644
+--- a/third_party/blink/common/device_memory/approximated_device_memory.cc
++++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
+@@ -27,6 +27,13 @@ void ApproximatedDeviceMemory::Initialize() {
+ 
+ // static
+ float ApproximatedDeviceMemory::GetApproximatedDeviceMemory() {
++  // With ReducedSystemInfo, navigator.deviceMemory and the Device-Memory /
++  // Sec-CH-Device-Memory request headers report the same value on every
++  // device. 8 is the Android maximum applied below, which every device with
++  // 8 GB of RAM or more reports anyway.
++  if (base::FeatureList::IsEnabled(features::kReducedSystemInfo)) {
++    return 8.0f;
++  }
+   return approximated_device_memory_gb_;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator_cpu_performance.cc b/third_party/blink/renderer/core/frame/navigator_cpu_performance.cc
+index 1b2753e..2f8edce 100644
+--- a/third_party/blink/renderer/core/frame/navigator_cpu_performance.cc
++++ b/third_party/blink/renderer/core/frame/navigator_cpu_performance.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_cpu_performance.h"
+ 
++#include "base/feature_list.h"
++#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/mojom/cpu_performance.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/core/frame/navigator.h"
+@@ -11,10 +13,37 @@
+ 
+ namespace blink {
+ 
++namespace {
++
++// Same core-count buckets as content::cpu_performance::GetTierFromCores().
++mojom::blink::PerformanceTier TierFromCores(unsigned int cores) {
++  if (cores == 0) {
++    return mojom::blink::PerformanceTier::kUnknown;
++  }
++  if (cores <= 2) {
++    return mojom::blink::PerformanceTier::kLow;
++  }
++  if (cores <= 4) {
++    return mojom::blink::PerformanceTier::kMid;
++  }
++  if (cores <= 12) {
++    return mojom::blink::PerformanceTier::kHigh;
++  }
++  return mojom::blink::PerformanceTier::kUltra;
++}
++
++}  // namespace
++
+ // static
+ uint16_t NavigatorCPUPerformance::cpuPerformance(Navigator& navigator) {
++  // With ReducedSystemInfo, the tier is derived from the value that
++  // navigator.hardwareConcurrency reports to this context (constant or
++  // per-site noise) instead of from the CPU model, so that both attributes
++  // agree and the tier reveals nothing beyond hardwareConcurrency.
+   mojom::blink::PerformanceTier tier =
+-      Platform::Current()->GetCpuPerformanceTier();
++      base::FeatureList::IsEnabled(features::kReducedSystemInfo)
++          ? TierFromCores(navigator.hardwareConcurrency())
++          : Platform::Current()->GetCpuPerformanceTier();
+   probe::ApplyCPUPerformanceOverride(
+       probe::ToCoreProbeSink(navigator.GetExecutionContext()), tier);
+   switch (tier) {
+diff --git a/third_party/blink/renderer/core/timing/memory_info.cc b/third_party/blink/renderer/core/timing/memory_info.cc
+index 2c2ecad..05cfb9d 100644
+--- a/third_party/blink/renderer/core/timing/memory_info.cc
++++ b/third_party/blink/renderer/core/timing/memory_info.cc
+@@ -32,9 +32,11 @@
+ 
+ #include <limits>
+ 
++#include "base/feature_list.h"
+ #include "base/memory/raw_ptr_exclusion.h"
+ #include "base/time/default_tick_clock.h"
+ #include "base/time/time.h"
++#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/math_extras.h"
+@@ -45,6 +47,19 @@ namespace blink {
+ static constexpr base::TimeDelta kTwentyMinutes = base::Minutes(20);
+ static constexpr base::TimeDelta kFiftyMs = base::Milliseconds(50);
+ 
++// The default V8 heap size limit derives from the amount of physical memory.
++// With kReducedSystemInfo, report the limit V8 configures for a device with
++// 8 GiB of RAM instead, matching the constant navigator.deviceMemory value.
++static size_t ReducedJsHeapSizeLimit() {
++  static const size_t limit = [] {
++    v8::ResourceConstraints constraints;
++    constraints.ConfigureDefaults(uint64_t{8} * 1024 * 1024 * 1024, 0);
++    return constraints.max_old_generation_size_in_bytes() +
++           constraints.max_young_generation_size_in_bytes();
++  }();
++  return limit;
++}
++
+ static void GetHeapSize(HeapInfo& info) {
+   v8::HeapStatistics heap_statistics;
+   v8::Isolate::GetCurrent()->GetHeapStatistics(&heap_statistics);
+@@ -52,7 +67,10 @@ static void GetHeapSize(HeapInfo& info) {
+       heap_statistics.used_heap_size() + heap_statistics.external_memory();
+   info.total_js_heap_size =
+       heap_statistics.total_physical_size() + heap_statistics.external_memory();
+-  info.js_heap_size_limit = heap_statistics.heap_size_limit();
++  info.js_heap_size_limit =
++      base::FeatureList::IsEnabled(features::kReducedSystemInfo)
++          ? ReducedJsHeapSizeLimit()
++          : heap_statistics.heap_size_limit();
+ }
+ 
+ class HeapSizeCache {
+diff --git a/third_party/blink/renderer/modules/netinfo/network_information.cc b/third_party/blink/renderer/modules/netinfo/network_information.cc
+index 81df80e..e20b382 100644
+--- a/third_party/blink/renderer/modules/netinfo/network_information.cc
++++ b/third_party/blink/renderer/modules/netinfo/network_information.cc
+@@ -183,6 +183,13 @@ void NetworkInformation::ConnectionChange(
+     bool save_data) {
+   DCHECK(GetExecutionContext()->IsContextThread());
+ 
++  // type and downlinkMax report constants, so changes of the underlying
++  // connection type must not be observable through typechange events either.
++  if (RuntimeEnabledFeatures::NetInfoConstantTypeEnabled()) {
++    type = type_;
++    downlink_max_mbps = downlink_max_mbps_;
++  }
++
+   const String host = Host();
+   uint32_t new_http_rtt_msec =
+       GetNetworkStateNotifier().RoundRtt(host, http_rtt);
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+index 5d35a35..52f3aa6 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ 
++#include "base/feature_list.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
++#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_object_builder.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_gpu_device_descriptor.h"
+@@ -143,6 +145,13 @@ GPUAdapterInfo* GPUAdapter::CreateAdapterInfoForAdapter() {
+     for (const auto& m : memory_heaps_span) {
+       info->AppendMemoryHeapInfo(MakeGarbageCollected<GPUMemoryHeapInfo>(m));
+     }
++  } else if (base::FeatureList::IsEnabled(features::kSpoofWebGLInfo)) {
++    // Like the unmasked WebGL vendor and renderer, do not expose the GPU
++    // vendor and architecture (which identify the SoC family). Empty strings
++    // are the specified values for unknown adapter information.
++    info = MakeGarbageCollected<GPUAdapterInfo>(
++        g_empty_string, g_empty_string, subgroup_min_size_, subgroup_max_size_,
++        is_fallback_adapter);
+   } else {
+     info = MakeGarbageCollected<GPUAdapterInfo>(
+         vendor_, architecture_, subgroup_min_size_, subgroup_max_size_,
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 2934eb7..2cbd5b0 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -4656,7 +4656,11 @@
+       status: {"Android": "", "default": "stable"},
+     },
+     {
++      // Sechromium: enabled so that NetworkInformation.type and downlinkMax
++      // do not reveal the connection type and radio technology. Can be
++      // disabled in chrome://flags#netinfo-constant-type.
+       name: "NetInfoConstantType",
++      status: "stable",
+     },
+     {
+       name: "NetInfoDownlinkMax",

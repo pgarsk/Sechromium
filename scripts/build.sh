@@ -32,9 +32,12 @@ log "filter lists"
 # (needs network access; the result depends on the day of the build).
 # SKIP_FILTERLISTS=1 keeps rulesets that are already in place (the CI build
 # stages restore the ones from the first stage, so all stages and resumed
-# builds use the same lists).
+# builds use the same lists). A ruleset without README.chromium comes from an
+# older version of build-filterlists.sh that wrote no license notices; it is
+# regenerated.
 filters_dir="$SRC_DIR/chrome/browser/resources/sechromium_adblock"
-if [[ "${SKIP_FILTERLISTS:-0}" == 1 && -s "$filters_dir/unindexed_ruleset.pb" ]]; then
+if [[ "${SKIP_FILTERLISTS:-0}" == 1 && -s "$filters_dir/unindexed_ruleset.pb" &&
+      -f "$filters_dir/README.chromium" ]]; then
   log "keeping the existing filter list ruleset ($(<"$filters_dir/ruleset_version.txt"))"
 else
   "$REPO_DIR/scripts/build-filterlists.sh" "$SRC_DIR" "$OUT_DIR"
@@ -89,3 +92,14 @@ mkdir -p "$DIST_DIR"
 version="${SECHROMIUM_VERSION:-$CHROMIUM_VERSION}"
 cp "$apk" "$DIST_DIR/Sechromium-$version-arm64.apk"
 log "APK: $DIST_DIR/Sechromium-$version-arm64.apk"
+# The unmodified filter lists compiled into this APK, with their notices
+# (written by build-filterlists.sh; absent for an empty placeholder ruleset).
+sources="$DIST_DIR/Sechromium-$version-filterlists-source.tar.xz"
+if [[ -s "$filters_dir/unindexed_ruleset.pb" ]]; then
+  [[ -f "$filters_dir/filterlists-source.tar.xz" ]] ||
+    die "$filters_dir/filterlists-source.tar.xz missing; run scripts/build-filterlists.sh"
+  cp "$filters_dir/filterlists-source.tar.xz" "$sources"
+  log "filter list sources: $sources"
+else
+  rm -f "$sources"
+fi

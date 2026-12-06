@@ -1,0 +1,1556 @@
+# Sechromium Script Blocker: hard block of local network access.
+# Documents and workers of sites without the "lan" capability cannot reach
+# the local network (local and loopback addresses) at all, and are never
+# asked for the local network permission. Earlier grants of that permission
+# are ignored for them. Sites with "lan" reach the local network without a
+# prompt, as before. Clients that are themselves in the local network (and
+# file: pages) still reach local addresses, but not loopback ones, unless they
+# have "lan".
+#
+# Content:
+# - ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride gets
+#   kForceBlock, mapped to LocalNetworkAccessRequestPolicy::kBlock whatever
+#   the feature state. kBlock is a plain block in the network service, checked
+#   on the real address after name resolution, without a prompt.
+# - ShouldOverrideLocalNetworkAccessRequestPolicyInContext() passes the
+#   client's outermost top-level origin, so that contextual rules apply. It
+#   is asked for committed documents, initial empty documents, subframe and
+#   renderer-initiated main frame navigations (links, popups, forms; their
+#   initiator is judged as a top-level document, like the new document),
+#   dedicated, shared and service workers (including their script fetches,
+#   which upstream evaluates without an override, and data:/blob: workers).
+#   Shared and service workers are judged in the context of their own origin
+#   if they are first-party, else of their top-level site.
+# - StoragePartitionImpl denies the Local Network Access permission for such
+#   clients without asking, and the Android platform permission if they are
+#   not themselves in the local network.
+# - Navigation preconnects and Early Hints preconnects to hosts that are in
+#   the local network by name or IP literal are skipped for such clients.
+# - RenderFrameHost::GetClientIPAddressSpace() exposes the address space of
+#   the current document.
+#
+# Chrome:
+# - script_blocker::LocalNetworkAccessOverride() returns kForceBlock instead
+#   of kBlockInsteadOfWarn and judges opaque origins by their precursor.
+# - The URL loader factory proxy refuses requests into the local network by
+#   name or IP literal before any connection is made, for subresources of
+#   documents, navigations started by a page, browser-initiated subframe
+#   navigations (judged by the embedding document), prefetches (judged by the
+#   referring page), prerenders (judged by the page that started them) and
+#   downloads (now proxied as well), including redirects of relayed requests.
+#   Top-level navigations the user started (typed addresses, bookmarks,
+#   reloads, the session history, restored tabs, "open in new tab") are not
+#   checked. Whether a client is itself local follows its real IP address
+#   space where known, else its name. Loads without a client security state
+#   (prefetch, prerender, downloads, subframe history navigations) also get
+#   kURLLoadOptionBlockLocalRequest, so the network service refuses local
+#   addresses that a public name resolves to.
+# - IsLocalNetworkUrl() uses network::GetAddressSpaceFromUrl(), the
+#   classification of the network service.
+# - WebSocket and WebTransport hooks and <link rel=preconnect>/dns-prefetch
+#   hints refuse local network targets for clients without "lan".
+# - The loading predictor's preconnect for a navigation a page started, and
+#   the preconnect on pointerdown on a link (both only with preloading
+#   enabled), skip local network targets for such pages.
+#
+# Not covered: WebRTC ICE candidates (Local Network Access checks for WebRTC
+# are disabled upstream), and preconnects to public names that resolve to
+# local addresses.
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index e346fd7..c07329c 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -6982,9 +6982,11 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+     bool is_for_network_service) {
+   // Sechromium: the Script Blocker checks every request of documents,
+-  // workers and navigations against the capabilities of its target site.
++  // workers, navigations, prefetches and downloads against the capabilities
++  // of its target site, and of its client for the local network.
+   script_blocker::ScriptBlockerURLLoaderFactory::MaybeProxy(
+-      browser_context, frame, type, isolation_info, factory_builder);
++      browser_context, frame, type, request_initiator, isolation_info,
++      factory_builder);
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   auto* web_request_api =
+@@ -8529,6 +8531,16 @@ content::ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+ ChromeContentBrowserClient::ShouldOverrideLocalNetworkAccessRequestPolicy(
+     content::BrowserContext* browser_context,
+     const url::Origin& origin) {
++  return ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++      browser_context, origin, /*top_frame_origin=*/std::nullopt);
++}
++
++content::ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
++ChromeContentBrowserClient::
++    ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++        content::BrowserContext* browser_context,
++        const url::Origin& origin,
++        const std::optional<url::Origin>& top_frame_origin) {
+ #if BUILDFLAG(IS_ANDROID)
+   if (base::android::device_info::is_automotive()) {
+     return content::ContentBrowserClient::
+@@ -8536,12 +8548,13 @@ ChromeContentBrowserClient::ShouldOverrideLocalNetworkAccessRequestPolicy(
+   }
+ #endif
+ 
+-  // Sechromium: sites with the "lan" capability of the Script Blocker reach
+-  // the local network without a prompt; all others need the permission.
++  // Sechromium: documents and workers of sites with the "lan" capability of
++  // the Script Blocker reach the local network without a prompt; all others
++  // are blocked outright, also without a prompt.
+   if (std::optional<content::ContentBrowserClient::
+                         LocalNetworkAccessRequestPolicyOverride>
+           script_blocker_override = script_blocker::LocalNetworkAccessOverride(
+-              browser_context, origin)) {
++              browser_context, origin, top_frame_origin)) {
+     return *script_blocker_override;
+   }
+ 
+diff --git a/chrome/browser/chrome_content_browser_client.h b/chrome/browser/chrome_content_browser_client.h
+index ddb9c8c..a021860 100644
+--- a/chrome/browser/chrome_content_browser_client.h
++++ b/chrome/browser/chrome_content_browser_client.h
+@@ -991,6 +991,11 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+   ShouldOverrideLocalNetworkAccessRequestPolicy(
+       content::BrowserContext* browser_context,
+       const url::Origin& origin) override;
++  LocalNetworkAccessRequestPolicyOverride
++  ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++      content::BrowserContext* browser_context,
++      const url::Origin& origin,
++      const std::optional<url::Origin>& top_frame_origin) override;
+   bool IsJitDisabledForSite(content::BrowserContext* browser_context,
+                             const GURL& site_url) override;
+   bool AreV8OptimizationsEnabledForSite(
+diff --git a/chrome/browser/navigation_predictor/BUILD.gn b/chrome/browser/navigation_predictor/BUILD.gn
+index d09fe9e..9c9c59c 100644
+--- a/chrome/browser/navigation_predictor/BUILD.gn
++++ b/chrome/browser/navigation_predictor/BUILD.gn
+@@ -54,6 +54,7 @@ source_set("impl") {
+     "//chrome/browser/preloading:prefs",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/search_engines",
++    "//chrome/browser/sechromium/script_blocker",
+     "//chrome/common",
+     "//components/no_state_prefetch/browser",
+     "//components/prefs",
+diff --git a/chrome/browser/navigation_predictor/anchor_element_preloader.cc b/chrome/browser/navigation_predictor/anchor_element_preloader.cc
+index c965fbf..a3b9254 100644
+--- a/chrome/browser/navigation_predictor/anchor_element_preloader.cc
++++ b/chrome/browser/navigation_predictor/anchor_element_preloader.cc
+@@ -10,6 +10,7 @@
+ #include "chrome/browser/predictors/loading_predictor_factory.h"
+ #include "chrome/browser/preloading/chrome_preloading.h"
+ #include "chrome/browser/preloading/preloading_prefs.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_hooks.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/preloading.h"
+@@ -56,6 +57,13 @@ AnchorElementPreloader::AnchorElementPreloader(
+ }
+ 
+ void AnchorElementPreloader::MaybePreconnect(const GURL& target) {
++  // Sechromium: preconnects are not subject to Local Network Access checks;
++  // none into the local network for pages whose site lacks the "lan"
++  // capability of the Script Blocker.
++  if (!script_blocker::AllowResourceHint(&*render_frame_host_, target)) {
++    return;
++  }
++
+   auto* web_contents =
+       content::WebContents::FromRenderFrameHost(&*render_frame_host_);
+   content::PreloadingData* preloading_data =
+diff --git a/chrome/browser/predictors/BUILD.gn b/chrome/browser/predictors/BUILD.gn
+index f16db3d..d2adc64 100644
+--- a/chrome/browser/predictors/BUILD.gn
++++ b/chrome/browser/predictors/BUILD.gn
+@@ -100,6 +100,7 @@ source_set("impl") {
+     "//chrome/browser/preloading/prefetch/no_state_prefetch",
+     "//chrome/browser/preloading/prerender",
+     "//chrome/browser/profiles:profile",
++    "//chrome/browser/sechromium/script_blocker",
+     "//chrome/common",
+     "//components/embedder_support",
+     "//components/embedder_support:user_agent",
+diff --git a/chrome/browser/predictors/loading_predictor.cc b/chrome/browser/predictors/loading_predictor.cc
+index fb01e01..80bbb9b 100644
+--- a/chrome/browser/predictors/loading_predictor.cc
++++ b/chrome/browser/predictors/loading_predictor.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/predictors/loading_stats_collector.h"
+ #include "chrome/browser/predictors/predictors_features.h"
+ #include "chrome/browser/predictors/resource_prefetch_predictor.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_hooks.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/service_worker_context.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -196,6 +197,16 @@ bool LoadingPredictor::PrepareForPageLoad(
+ 
+   TRACE_EVENT("loading", "LoadingPredictor::PrepareForPageLoad");
+ 
++  // Sechromium: no preconnects into the local network for a navigation that
++  // a page whose site lacks the "lan" capability of the Script Blocker
++  // started. The navigation itself is blocked.
++  if ((origin == HintOrigin::NAVIGATION ||
++       origin == HintOrigin::OPTIMIZATION_GUIDE) &&
++      !script_blocker::AllowNavigationPreconnect(profile_, initiator_frame_id,
++                                                 initiator_origin, url)) {
++    return false;
++  }
++
+   // Prewarm disk cache before preconnecting network.
+   MaybePrewarmResources(initiator_origin, url);
+ 
+diff --git a/chrome/browser/predictors/network_hints_handler_impl.cc b/chrome/browser/predictors/network_hints_handler_impl.cc
+index fd78d2d..f670fe8 100644
+--- a/chrome/browser/predictors/network_hints_handler_impl.cc
++++ b/chrome/browser/predictors/network_hints_handler_impl.cc
+@@ -10,6 +10,7 @@
+ #include "chrome/browser/predictors/loading_predictor.h"
+ #include "chrome/browser/predictors/loading_predictor_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_hooks.h"
+ #include "content/public/browser/preconnect_manager.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+@@ -102,6 +103,11 @@ void NetworkHintsHandlerImpl::PrefetchDNS(
+ 
+   std::vector<GURL> gurls;
+   for (const auto& url : urls) {
++    // Sechromium: no lookups of local network names for pages whose site
++    // lacks the "lan" capability of the Script Blocker.
++    if (!script_blocker::AllowResourceHint(render_frame_host, url.GetURL())) {
++      continue;
++    }
+     gurls.emplace_back(url.GetURL());
+   }
+   base::UnguessableToken network_restrictions_id =
+@@ -131,6 +137,13 @@ void NetworkHintsHandlerImpl::Preconnect(const url::SchemeHostPort& url,
+   if (!render_frame_host)
+     return;
+ 
++  // Sechromium: preconnects are not subject to Local Network Access checks;
++  // none into the local network for pages whose site lacks the "lan"
++  // capability of the Script Blocker.
++  if (!script_blocker::AllowResourceHint(render_frame_host, url.GetURL())) {
++    return;
++  }
++
+   base::UnguessableToken network_restrictions_id =
+       render_frame_host->GetNetworkRestrictionsID();
+   const content::StoragePartitionConfig& storage_partition_config =
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+index 55221ca..eec6498 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
+ #include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
++#include "chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "net/base/net_errors.h"
+@@ -33,7 +34,21 @@ ScriptBlockerService* EnforcingService(content::BrowserContext* context) {
+   return service && service->policy().enforced ? service : nullptr;
+ }
+ 
+-// Whether the frame's page may contact |url| ("fetch" on the target).
++// Whether the document of |frame| must not reach |url| in the local network
++// (its site lacks "lan").
++bool IsLocalNetworkAccessBlockedForFrame(const ScriptBlockerService& service,
++                                         content::RenderFrameHost* frame,
++                                         const GURL& url,
++                                         const GURL& top_url) {
++  GURL client_url = ScriptBlockerService::DocumentUrlForPolicy(
++      frame->GetLastCommittedURL(), frame->GetLastCommittedOrigin());
++  return IsLocalNetworkAccessBlocked(
++      service, client_url, frame->GetClientIPAddressSpace(), top_url, url);
++}
++
++// Whether the frame's page may contact |url|: the target needs "fetch", and
++// a target in the local network needs "lan" on the frame's document. Targets
++// in the local network are refused here before any connection is made.
+ bool AllowConnection(content::RenderFrameHost* frame,
+                      const GURL& url,
+                      const GURL& fallback_top_url) {
+@@ -46,6 +61,14 @@ bool AllowConnection(content::RenderFrameHost* frame,
+   if (!top_url.is_valid()) {
+     top_url = fallback_top_url;
+   }
++  if (IsLocalNetworkAccessBlockedForFrame(*service, frame, url, top_url)) {
++    ScriptBlockerPageData::Record(
++        frame,
++        ScriptBlockerService::DocumentUrlForPolicy(
++            frame->GetLastCommittedURL(), frame->GetLastCommittedOrigin()),
++        Capability::kLan, /*allowed=*/false, /*is_document=*/false);
++    return false;
++  }
+   bool allowed = HasCapability(service->GetCapabilities(url, top_url),
+                                Capability::kFetch);
+   ScriptBlockerPageData::Record(frame, url, Capability::kFetch, allowed,
+@@ -147,24 +170,65 @@ void GetWorkerCapabilities(content::BrowserContext* context,
+   *allow_wasm = *allow_wasm && HasCapability(capabilities, Capability::kWasm);
+ }
+ 
+-std::optional<content::ContentBrowserClient::
+-                  LocalNetworkAccessRequestPolicyOverride>
++std::optional<
++    content::ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride>
+ LocalNetworkAccessOverride(content::BrowserContext* context,
+-                           const url::Origin& origin) {
++                           const url::Origin& origin,
++                           const std::optional<url::Origin>& top_frame_origin) {
+   using Override =
+       content::ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride;
+   ScriptBlockerService* service = EnforcingService(context);
+   if (!service) {
+     return std::nullopt;
+   }
+-  if (origin.opaque()) {
+-    return Override::kBlockInsteadOfWarn;
++  // Opaque origins (sandboxed and data: documents and workers) are judged by
++  // the origin that created them; without one they get the DEFAULT preset.
++  GURL url = ScriptBlockerService::DocumentUrlForPolicy(GURL(), origin);
++  if (url.is_valid() && !url.SchemeIsHTTPOrHTTPS() && !url.SchemeIsFile()) {
++    // Browser-internal pages and workers are not subject to the Script
++    // Blocker.
++    return std::nullopt;
+   }
+-  GURL url = origin.GetURL();
+-  // Judged as a top-level document: the origin is the requesting page.
+-  return HasCapability(service->GetCapabilities(url, url), Capability::kLan)
++  // Without a known top-level document, the client is judged as one itself.
++  GURL top_url;
++  if (top_frame_origin) {
++    top_url =
++        ScriptBlockerService::DocumentUrlForPolicy(GURL(), *top_frame_origin);
++  }
++  if (!top_url.is_valid()) {
++    top_url = url;
++  }
++  return HasCapability(service->GetCapabilities(url, top_url), Capability::kLan)
+              ? Override::kForceAllow
+-             : Override::kBlockInsteadOfWarn;
++             : Override::kForceBlock;
++}
++
++bool AllowResourceHint(content::RenderFrameHost* frame, const GURL& url) {
++  ScriptBlockerService* service =
++      frame ? EnforcingService(frame->GetBrowserContext()) : nullptr;
++  return !service ||
++         !IsLocalNetworkAccessBlockedForFrame(
++             *service, frame, url, ScriptBlockerService::TopUrlForFrame(frame));
++}
++
++bool AllowNavigationPreconnect(
++    content::BrowserContext* context,
++    content::GlobalRenderFrameHostId initiator_frame_id,
++    const std::optional<url::Origin>& initiator_origin,
++    const GURL& url) {
++  ScriptBlockerService* service = context ? EnforcingService(context) : nullptr;
++  if (!service || !initiator_frame_id || !initiator_origin) {
++    return true;
++  }
++  GURL client_url =
++      ScriptBlockerService::DocumentUrlForPolicy(GURL(), *initiator_origin);
++  std::optional<network::mojom::IPAddressSpace> client_space;
++  if (content::RenderFrameHost* initiator =
++          content::RenderFrameHost::FromID(initiator_frame_id)) {
++    client_space = initiator->GetClientIPAddressSpace();
++  }
++  return !IsLocalNetworkAccessBlocked(*service, client_url, client_space,
++                                      client_url, url);
+ }
+ 
+ void UpdateRendererContentSettings(
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+index bf14c67..391c129 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ 
+ #include "content/public/browser/content_browser_client.h"
++#include "content/public/browser/global_routing_id.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "services/network/public/mojom/web_transport.mojom-forward.h"
+ #include "services/network/public/mojom/websocket.mojom-forward.h"
+@@ -73,13 +74,33 @@ void GetWorkerCapabilities(content::BrowserContext* context,
+                            bool* allow_webgl,
+                            bool* allow_wasm);
+ 
+-// How the local network access of a document from |origin| is handled: sites
+-// with "lan" reach the local network without a prompt, all others need the
+-// local network permission. std::nullopt if the Script Blocker is off.
+-std::optional<content::ContentBrowserClient::
+-                  LocalNetworkAccessRequestPolicyOverride>
++// How the local network access of a document or worker from |origin| in a
++// page whose top-level document is from |top_frame_origin| is handled: sites
++// with "lan" reach the local network without a prompt (kForceAllow), all
++// others are blocked outright, also without a prompt (kForceBlock).
++// std::nullopt if the Script Blocker is off or |origin| is browser-internal.
++std::optional<
++    content::ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride>
+ LocalNetworkAccessOverride(content::BrowserContext* context,
+-                           const url::Origin& origin);
++                           const url::Origin& origin,
++                           const std::optional<url::Origin>& top_frame_origin);
++
++// Whether the frame's document may send a resource hint (preconnect, DNS
++// prefetch) for |url|: not into the local network if its site lacks "lan".
++// Resource hints open connections without Local Network Access checks.
++bool AllowResourceHint(content::RenderFrameHost* frame, const GURL& url);
++
++// Whether the browser may preconnect to |url| for a top-level navigation
++// that the document |initiator_frame_id| from |initiator_origin| started: not
++// into the local network if its site lacks "lan". The initiator is judged as
++// a top-level document, as for the navigation itself. Navigations without an
++// initiator document (typed addresses, the session history) are not
++// restricted.
++bool AllowNavigationPreconnect(
++    content::BrowserContext* context,
++    content::GlobalRenderFrameHostId initiator_frame_id,
++    const std::optional<url::Origin>& initiator_origin,
++    const GURL& url);
+ 
+ // Applies the per-document capabilities (script, webgl, wasm, lazy_load,
+ // noscript) to the settings sent with a navigation commit, and records the
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.cc b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.cc
+index 3446a14..0dd344f 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.cc
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.cc
+@@ -7,21 +7,22 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+-#include "base/strings/string_util.h"
+ #include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
+ #include "chrome/browser/sechromium/script_blocker/script_blocker_service.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+-#include "net/base/ip_address.h"
+ #include "net/base/isolation_info.h"
+ #include "net/base/net_errors.h"
+ #include "net/url_request/redirect_info.h"
++#include "services/network/public/cpp/ip_address_space_util.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/url_loader_completion_status.h"
+ #include "services/network/public/cpp/url_loader_factory_builder.h"
++#include "services/network/public/mojom/client_security_state.mojom.h"
+ #include "services/network/public/mojom/early_hints.mojom.h"
+ #include "services/network/public/mojom/fetch_api.mojom-shared.h"
+ #include "services/network/public/mojom/url_loader.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "url/origin.h"
+ 
+@@ -29,6 +30,7 @@ namespace script_blocker {
+ 
+ namespace {
+ 
++using network::mojom::IPAddressSpace;
+ using network::mojom::RequestDestination;
+ 
+ // Everything needed to judge a request and the redirects it follows.
+@@ -37,11 +39,123 @@ struct RequestCheck {
+   content::GlobalRenderFrameHostId frame_id;
+   GURL top_url;
+   std::optional<Capability> capability;
+-  // Set for top-level navigations started by a page: the page's URL, for
+-  // the local network check.
+-  GURL navigation_initiator;
++  // The document or worker whose "lan" capability decides about targets in
++  // the local network, the top-level document of its page and its IP address
++  // space, if known. |lan_client| is invalid if there is no such check, e.g.
++  // for navigations the user started.
++  GURL lan_client;
++  GURL lan_client_top;
++  std::optional<IPAddressSpace> lan_client_space;
+ };
+ 
++// Whether a client at |client_url| must not reach the local network: it is
++// a web page or worker on the internet (by |client_space|, if known, else by
++// its name) and its site lacks "lan".
++bool MustStayOutOfLocalNetwork(const ScriptBlockerService& service,
++                               const GURL& client_url,
++                               std::optional<IPAddressSpace> client_space,
++                               const GURL& top_url) {
++  if (!client_url.SchemeIsHTTPOrHTTPS()) {
++    // Browser-internal pages are not subject to the Script Blocker; file:
++    // pages are in the local network.
++    return false;
++  }
++  const bool client_is_local =
++      client_space && *client_space != IPAddressSpace::kUnknown
++          ? *client_space != IPAddressSpace::kPublic
++          : IsLocalNetworkUrl(client_url);
++  return !client_is_local &&
++         !HasCapability(
++             service.GetCapabilities(client_url,
++                                     top_url.is_valid() ? top_url : client_url),
++             Capability::kLan);
++}
++
++// Sets the client whose "lan" capability decides about |request|: the page
++// that asked for a prefetch or started a prerender, the page that started a
++// navigation, the embedding document of a subframe navigation the browser
++// started (e.g. from the session history), or else the document that made the
++// request. Leaves it unset for top-level navigations the user started, and
++// for requests of workers without a document, which the network service
++// checks against the worker's IP address space.
++void SetLocalNetworkClient(const network::ResourceRequest& request,
++                           bool is_navigation,
++                           bool is_download,
++                           const GURL& prefetch_client,
++                           RequestCheck& check) {
++  content::RenderFrameHost* frame =
++      content::RenderFrameHost::FromID(check.frame_id);
++  if (prefetch_client.is_valid()) {
++    check.lan_client = prefetch_client;
++    check.lan_client_top =
++        frame ? ScriptBlockerService::TopUrlForFrame(frame) : prefetch_client;
++    if (frame) {
++      check.lan_client_space = frame->GetClientIPAddressSpace();
++    }
++    return;
++  }
++
++  if (is_navigation) {
++    const network::mojom::ClientSecurityState* initiator_state =
++        request.trusted_params
++            ? request.trusted_params->client_security_state.get()
++            : nullptr;
++    if (initiator_state && request.request_initiator) {
++      // A navigation a page started (a link, form, popup or script), with
++      // the initiator's state, which the network service enforces as well.
++      check.lan_client = ScriptBlockerService::DocumentUrlForPolicy(
++          GURL(), *request.request_initiator);
++      check.lan_client_space = initiator_state->ip_address_space;
++      // The isolation info of a navigation is the destination's: the
++      // initiator of a top-level navigation is judged as a top-level
++      // document, that of a subframe navigation in the frame's page.
++      check.lan_client_top = request.is_outermost_main_frame || !frame
++                                 ? check.lan_client
++                                 : ScriptBlockerService::TopUrlForFrame(frame);
++      return;
++    }
++    if (request.is_outermost_main_frame) {
++      // A prerender is loaded on behalf of the page that started it. Other
++      // top-level navigations without the initiator's state are the user's
++      // (typed addresses, bookmarks, reloads, the session history, restored
++      // tabs, "open in new tab"), whichever page they originally came from.
++      if (request.request_initiator && frame &&
++          frame->IsInLifecycleState(
++              content::RenderFrameHost::LifecycleState::kPrerendering)) {
++        check.lan_client = ScriptBlockerService::DocumentUrlForPolicy(
++            GURL(), *request.request_initiator);
++        check.lan_client_top = check.lan_client;
++      }
++      return;
++    }
++    content::RenderFrameHost* parent =
++        frame ? frame->GetParentOrOuterDocument() : nullptr;
++    if (parent) {
++      check.lan_client = ScriptBlockerService::DocumentUrlForPolicy(
++          parent->GetLastCommittedURL(), parent->GetLastCommittedOrigin());
++      check.lan_client_top = ScriptBlockerService::TopUrlForFrame(parent);
++      check.lan_client_space = parent->GetClientIPAddressSpace();
++    }
++    return;
++  }
++
++  if (!request.request_initiator || !frame) {
++    return;
++  }
++  const bool is_frame_document =
++      frame->GetLastCommittedOrigin() == *request.request_initiator;
++  if (!is_frame_document && !is_download) {
++    // Left to the network service, which knows the client's address space.
++    return;
++  }
++  check.lan_client = ScriptBlockerService::DocumentUrlForPolicy(
++      GURL(), *request.request_initiator);
++  check.lan_client_top = check.top_url;
++  if (is_frame_document) {
++    check.lan_client_space = frame->GetClientIPAddressSpace();
++  }
++}
++
+ // Whether |url| may be loaded. Records the decision for the page's UI.
+ bool Check(const RequestCheck& check, const GURL& url) {
+   ScriptBlockerService* service = check.service.get();
+@@ -51,20 +165,15 @@ bool Check(const RequestCheck& check, const GURL& url) {
+   content::RenderFrameHost* frame =
+       content::RenderFrameHost::FromID(check.frame_id);
+ 
+-  if (check.navigation_initiator.is_valid() && IsLocalNetworkUrl(url) &&
+-      !IsLocalNetworkUrl(check.navigation_initiator)) {
+-    // A page from the internet sends the top-level document into the local
+-    // network (e.g. a link or form to the router). The page needs "lan".
+-    bool allowed = HasCapability(
+-        service->GetCapabilities(check.navigation_initiator,
+-                                 check.navigation_initiator),
+-        Capability::kLan);
+-    if (!allowed) {
+-      ScriptBlockerPageData::Record(frame, check.navigation_initiator,
+-                                    Capability::kLan, /*allowed=*/false,
+-                                    /*is_document=*/false);
+-      return false;
+-    }
++  if (check.lan_client.is_valid() &&
++      IsLocalNetworkAccessBlocked(*service, check.lan_client,
++                                  check.lan_client_space, check.lan_client_top,
++                                  url)) {
++    // A page from the internet reaches into the local network (e.g. a fetch,
++    // a link, an iframe or a form to the router). Its site needs "lan".
++    ScriptBlockerPageData::Record(frame, check.lan_client, Capability::kLan,
++                                  /*allowed=*/false, /*is_document=*/false);
++    return false;
+   }
+ 
+   if (!check.capability) {
+@@ -133,17 +242,20 @@ bool IsLocalNetworkUrl(const GURL& url) {
+   if (!url.is_valid() || !url.has_host()) {
+     return false;
+   }
+-  std::string_view host = url.HostNoBracketsPiece();
+-  if (std::optional<net::IPAddress> address =
+-          net::IPAddress::FromIPLiteral(host)) {
+-    return !address->IsPubliclyRoutable();
+-  }
+-  std::string lower = base::ToLowerASCII(host);
+-  while (!lower.empty() && lower.back() == '.') {
+-    lower.pop_back();
+-  }
+-  return lower == "localhost" || lower.ends_with(".localhost") ||
+-         lower.ends_with(".local");
++  // The classification the network service applies to the client's
++  // requests, including any IP address space overrides.
++  std::optional<IPAddressSpace> space = network::GetAddressSpaceFromUrl(url);
++  return space && *space != IPAddressSpace::kPublic &&
++         *space != IPAddressSpace::kUnknown;
++}
++
++bool IsLocalNetworkAccessBlocked(const ScriptBlockerService& service,
++                                 const GURL& client_url,
++                                 std::optional<IPAddressSpace> client_space,
++                                 const GURL& top_url,
++                                 const GURL& target_url) {
++  return IsLocalNetworkUrl(target_url) &&
++         MustStayOutOfLocalNetwork(service, client_url, client_space, top_url);
+ }
+ 
+ // Relays one request between the client and the next factory, re-checking
+@@ -249,10 +361,11 @@ void ScriptBlockerURLLoaderFactory::MaybeProxy(
+     content::BrowserContext* browser_context,
+     content::RenderFrameHost* frame,
+     content::ContentBrowserClient::URLLoaderFactoryType type,
++    const url::Origin& request_initiator,
+     const net::IsolationInfo& isolation_info,
+     network::URLLoaderFactoryBuilder& factory_builder) {
+   using Type = content::ContentBrowserClient::URLLoaderFactoryType;
+-  if (type == Type::kDownload || type == Type::kDevTools) {
++  if (type == Type::kDevTools) {
+     return;
+   }
+   ScriptBlockerService* service = ScriptBlockerService::Get(browser_context);
+@@ -266,12 +379,19 @@ void ScriptBlockerURLLoaderFactory::MaybeProxy(
+   } else if (frame) {
+     top_url = ScriptBlockerService::TopUrlForFrame(frame);
+   }
++  // Prefetch requests carry no initiator; the factory's is the page that
++  // asked for the prefetch (opaque for prefetches the browser started).
++  GURL prefetch_client;
++  if (type == Type::kPrefetch) {
++    prefetch_client =
++        ScriptBlockerService::DocumentUrlForPolicy(GURL(), request_initiator);
++  }
+   auto [loader_receiver, target_factory] = factory_builder.Append();
+   base::MakeSelfDeleting<ScriptBlockerURLLoaderFactory>(
+       std::move(loader_receiver), std::move(target_factory),
+       service->GetWeakPtr(),
+       frame ? frame->GetGlobalId() : content::GlobalRenderFrameHostId(),
+-      std::move(top_url), type == Type::kNavigation);
++      std::move(top_url), type, std::move(prefetch_client));
+ }
+ 
+ ScriptBlockerURLLoaderFactory::ScriptBlockerURLLoaderFactory(
+@@ -280,14 +400,24 @@ ScriptBlockerURLLoaderFactory::ScriptBlockerURLLoaderFactory(
+     base::WeakPtr<ScriptBlockerService> service,
+     content::GlobalRenderFrameHostId frame_id,
+     GURL top_url,
+-    bool is_navigation,
++    content::ContentBrowserClient::URLLoaderFactoryType type,
++    GURL prefetch_client,
+     base::SelfDeletingPassKey pass_key)
+     : network::SelfDeletingURLLoaderFactory(std::move(loader_receiver),
+                                             pass_key),
+       service_(std::move(service)),
+       frame_id_(frame_id),
+       top_url_(std::move(top_url)),
+-      is_navigation_(is_navigation) {
++      is_navigation_(
++          type ==
++          content::ContentBrowserClient::URLLoaderFactoryType::kNavigation),
++      is_prefetch_(
++          type ==
++          content::ContentBrowserClient::URLLoaderFactoryType::kPrefetch),
++      is_download_(
++          type ==
++          content::ContentBrowserClient::URLLoaderFactoryType::kDownload),
++      prefetch_client_(std::move(prefetch_client)) {
+   target_factory_.Bind(std::move(target_factory));
+   target_factory_.set_disconnect_handler(
+       base::BindOnce(&ScriptBlockerURLLoaderFactory::OnTargetFactoryError,
+@@ -307,29 +437,52 @@ void ScriptBlockerURLLoaderFactory::CreateLoaderAndStart(
+   check.service = service_;
+   check.frame_id = frame_id_;
+   check.top_url = TopUrlForRequest(request);
+-  check.capability = CapabilityForRequest(request);
+-  if (is_navigation_ && request.is_outermost_main_frame &&
+-      request.request_initiator && !request.request_initiator->opaque()) {
+-    check.navigation_initiator = request.request_initiator->GetURL();
++  // Downloads only get the local network check.
++  if (!is_download_) {
++    check.capability = CapabilityForRequest(request);
+   }
++  SetLocalNetworkClient(request, is_navigation_, is_download_, prefetch_client_,
++                        check);
+ 
+-  const bool needs_checks =
+-      check.capability.has_value() || check.navigation_initiator.is_valid();
+-  if (!needs_checks) {
+-    target_factory_->CreateLoaderAndStart(
+-        std::move(loader_receiver), request_id, options, request,
+-        std::move(client), traffic_annotation);
+-    return;
+-  }
+-  if (!Check(check, request.url)) {
++  if ((check.capability.has_value() || check.lan_client.is_valid()) &&
++      !Check(check, request.url)) {
+     mojo::Remote<network::mojom::URLLoaderClient>(std::move(client))
+         ->OnComplete(
+             network::URLLoaderCompletionStatus(net::ERR_BLOCKED_BY_CLIENT));
+     return;
+   }
++
++  // Loads the browser makes on behalf of a page without the page's client
++  // security state (prefetches, prerenders, downloads, subframe navigations
++  // from the session history) get no Local Network Access checks in the
++  // network service. If their client must stay out of the local network,
++  // local and loopback addresses are refused there outright, also those a
++  // public name resolves to.
++  const bool is_load_for_page = is_navigation_ || is_prefetch_ || is_download_;
++  uint32_t effective_options = options;
++  ScriptBlockerService* service = service_.get();
++  if (is_load_for_page && check.lan_client.is_valid() && service &&
++      service->policy().enforced &&
++      !(request.trusted_params &&
++        request.trusted_params->client_security_state) &&
++      MustStayOutOfLocalNetwork(*service, check.lan_client,
++                                check.lan_client_space, check.lan_client_top)) {
++    effective_options |= network::mojom::kURLLoadOptionBlockLocalRequest;
++  }
++
++  // Requests that need a capability, and page loads with a client, are
++  // relayed so that their redirects are checked as well.
++  const bool needs_relay = check.capability.has_value() ||
++                           (is_load_for_page && check.lan_client.is_valid());
++  if (!needs_relay) {
++    target_factory_->CreateLoaderAndStart(
++        std::move(loader_receiver), request_id, effective_options, request,
++        std::move(client), traffic_annotation);
++    return;
++  }
+   auto* relay = new Request(std::move(check), std::move(loader_receiver),
+                             std::move(client));
+-  relay->Start(target_factory_.get(), request_id, options, request,
++  relay->Start(target_factory_.get(), request_id, effective_options, request,
+                traffic_annotation);
+ }
+ 
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h
+index b91187e..a13ad8c 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_url_loader_factory.h
+@@ -13,6 +13,7 @@
+ #include "content/public/browser/global_routing_id.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "services/network/public/cpp/self_deleting_url_loader_factory.h"
++#include "services/network/public/mojom/ip_address_space.mojom-shared.h"
+ #include "url/gurl.h"
+ 
+ namespace content {
+@@ -29,6 +30,10 @@ class URLLoaderFactoryBuilder;
+ struct ResourceRequest;
+ }  // namespace network
+ 
++namespace url {
++class Origin;
++}
++
+ namespace script_blocker {
+ 
+ class ScriptBlockerService;
+@@ -38,22 +43,40 @@ class ScriptBlockerService;
+ std::optional<Capability> CapabilityForRequest(
+     const network::ResourceRequest& request);
+ 
+-// Whether |url| points into the local network by its name or address
+-// (loopback and private IP literals, localhost and .local names).
++// Whether |url| points into the local network by its name or address, as
++// Local Network Access classifies it: local and loopback IP literals,
++// localhost and .local names.
+ bool IsLocalNetworkUrl(const GURL& url);
+ 
+-// Sits in front of the network for documents, workers and navigations of a
+-// profile and fails requests (and redirects) to sites that lack the needed
+-// capability with net::ERR_BLOCKED_BY_CLIENT. Runs on the UI thread.
++// Whether a document or worker at |client_url| in a page whose top-level
++// document is at |top_url| must not reach |target_url|: the target is in the
++// local network by its name or address, the client is not, and the client's
++// site lacks "lan". The client is in the local network if |client_space| (its
++// IP address space, if known) is local or loopback, or else by its name.
++bool IsLocalNetworkAccessBlocked(
++    const ScriptBlockerService& service,
++    const GURL& client_url,
++    std::optional<network::mojom::IPAddressSpace> client_space,
++    const GURL& top_url,
++    const GURL& target_url);
++
++// Sits in front of the network for documents, workers, navigations,
++// prefetches and downloads of a profile and fails requests (and redirects) to
++// sites that lack the needed capability, and requests of sites without "lan"
++// into the local network, with net::ERR_BLOCKED_BY_CLIENT. Runs on the UI
++// thread.
+ class ScriptBlockerURLLoaderFactory
+     : public network::SelfDeletingURLLoaderFactory {
+  public:
+   // Installs the proxy in |factory_builder| if the profile has a Script
+-  // Blocker that is enforced.
++  // Blocker that is enforced. |request_initiator| is the one
++  // ContentBrowserClient::WillCreateURLLoaderFactory() receives (for
++  // prefetches the page that asked for them).
+   static void MaybeProxy(
+       content::BrowserContext* browser_context,
+       content::RenderFrameHost* frame,
+       content::ContentBrowserClient::URLLoaderFactoryType type,
++      const url::Origin& request_initiator,
+       const net::IsolationInfo& isolation_info,
+       network::URLLoaderFactoryBuilder& factory_builder);
+ 
+@@ -63,7 +86,8 @@ class ScriptBlockerURLLoaderFactory
+       base::WeakPtr<ScriptBlockerService> service,
+       content::GlobalRenderFrameHostId frame_id,
+       GURL top_url,
+-      bool is_navigation,
++      content::ContentBrowserClient::URLLoaderFactoryType type,
++      GURL prefetch_client,
+       base::SelfDeletingPassKey pass_key);
+   ScriptBlockerURLLoaderFactory(const ScriptBlockerURLLoaderFactory&) = delete;
+   ScriptBlockerURLLoaderFactory& operator=(
+@@ -92,6 +116,11 @@ class ScriptBlockerURLLoaderFactory
+   const content::GlobalRenderFrameHostId frame_id_;
+   const GURL top_url_;
+   const bool is_navigation_;
++  const bool is_prefetch_;
++  const bool is_download_;
++  // For prefetch factories: the page that asked for the prefetches, the
++  // client of all their requests.
++  const GURL prefetch_client_;
+ };
+ 
+ }  // namespace script_blocker
+diff --git a/content/browser/loader/navigation_early_hints_manager.cc b/content/browser/loader/navigation_early_hints_manager.cc
+index ce0876b..d9585cf 100644
+--- a/content/browser/loader/navigation_early_hints_manager.cc
++++ b/content/browser/loader/navigation_early_hints_manager.cc
+@@ -8,6 +8,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "content/browser/connection_allowlist_utils.h"
++#include "content/browser/renderer_host/local_network_access_util.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/global_request_id.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -517,6 +518,15 @@ void NavigationEarlyHintsManager::MaybePreconnect(
+     return;
+   }
+ 
++  // Preconnects are not subject to Local Network Access checks: no
++  // connections into the local network for a page whose local network
++  // requests the embedder blocks outright.
++  if (IsLocalNetworkTargetForceBlocked(&*browser_context_, origin_,
++                                       isolation_info_.top_frame_origin(),
++                                       link->href)) {
++    return;
++  }
++
+   network::mojom::NetworkContext* network_context = GetNetworkContext();
+   if (!network_context) {
+     return;
+diff --git a/content/browser/renderer_host/local_network_access_util.cc b/content/browser/renderer_host/local_network_access_util.cc
+index 185fe49..d28d7af 100644
+--- a/content/browser/renderer_host/local_network_access_util.cc
++++ b/content/browser/renderer_host/local_network_access_util.cc
+@@ -9,6 +9,7 @@
+ #include "content/browser/renderer_host/policy_container_host.h"
+ #include "content/common/features.h"
+ #include "content/public/browser/content_browser_client.h"
++#include "content/public/common/content_client.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/url_constants.h"
+@@ -18,6 +19,7 @@
+ #include "services/network/public/mojom/client_security_state.mojom.h"
+ #include "services/network/public/mojom/ip_address_space.mojom.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
+ 
+ namespace content {
+ namespace {
+@@ -391,7 +393,56 @@ Policy OverrideLocalNetworkAccessPolicy(
+     case content::ContentBrowserClient::
+         LocalNetworkAccessRequestPolicyOverride::kWarnInsteadOfBlock:
+       return OverrideToWarnInsteadOfBlock(policy);
++    case ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
++        kForceBlock:
++      // A hard block, also where the feature state would allow (e.g. main
++      // frame navigations), and without a permission prompt.
++      return Policy::kBlock;
++  }
++}
++
++Policy ApplyLocalNetworkAccessPolicyOverride(
++    BrowserContext* browser_context,
++    const url::Origin& origin,
++    const std::optional<url::Origin>& top_frame_origin,
++    Policy policy) {
++  if (!browser_context) {
++    return policy;
++  }
++  return OverrideLocalNetworkAccessPolicy(
++      policy, GetContentClient()
++                  ->browser()
++                  ->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                      browser_context, origin, top_frame_origin));
++}
++
++bool IsLocalNetworkTargetForceBlocked(
++    BrowserContext* browser_context,
++    const url::Origin& origin,
++    const std::optional<url::Origin>& top_frame_origin,
++    const GURL& url) {
++  if (!browser_context) {
++    return false;
++  }
++  std::optional<AddressSpace> target_space =
++      network::GetAddressSpaceFromUrl(url);
++  if (!target_space || *target_space == AddressSpace::kPublic ||
++      *target_space == AddressSpace::kUnknown) {
++    return false;
++  }
++  return GetContentClient()
++             ->browser()
++             ->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                 browser_context, origin, top_frame_origin) ==
++         ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
++             kForceBlock;
++}
++
++url::Origin TopFrameOriginForStorageKey(const blink::StorageKey& storage_key) {
++  if (storage_key.IsFirstPartyContext()) {
++    return storage_key.origin();
+   }
++  return url::Origin::Create(storage_key.top_level_site().GetURL());
+ }
+ 
+ }  // namespace content
+diff --git a/content/browser/renderer_host/local_network_access_util.h b/content/browser/renderer_host/local_network_access_util.h
+index 805a000..da1c020 100644
+--- a/content/browser/renderer_host/local_network_access_util.h
++++ b/content/browser/renderer_host/local_network_access_util.h
+@@ -5,15 +5,23 @@
+ #ifndef CONTENT_BROWSER_RENDERER_HOST_LOCAL_NETWORK_ACCESS_UTIL_H_
+ #define CONTENT_BROWSER_RENDERER_HOST_LOCAL_NETWORK_ACCESS_UTIL_H_
+ 
++#include <optional>
++
+ #include "content/common/content_export.h"
+ #include "content/public/browser/content_browser_client.h"
+ #include "services/network/public/mojom/client_security_state.mojom-forward.h"
+ #include "services/network/public/mojom/ip_address_space.mojom-forward.h"
+ #include "services/network/public/mojom/url_response_head.mojom-forward.h"
+ #include "url/gurl.h"
++#include "url/origin.h"
++
++namespace blink {
++class StorageKey;
++}
+ 
+ namespace content {
+ 
++class BrowserContext;
+ class ContentBrowserClient;
+ struct PolicyContainerPolicies;
+ 
+@@ -98,6 +106,33 @@ OverrideLocalNetworkAccessPolicy(
+     ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+         policy_override);
+ 
++// Asks the embedder how to treat the local network requests of a client from
++// `origin` in a page whose outermost top-level document is from
++// `top_frame_origin`, and applies the answer to `policy`. Returns `policy`
++// unchanged if `browser_context` is null.
++network::mojom::LocalNetworkAccessRequestPolicy
++ApplyLocalNetworkAccessPolicyOverride(
++    BrowserContext* browser_context,
++    const url::Origin& origin,
++    const std::optional<url::Origin>& top_frame_origin,
++    network::mojom::LocalNetworkAccessRequestPolicy policy);
++
++// Whether `url` is known from its host alone (IP literal, localhost, .local)
++// to be in the local network, and the embedder blocks the local network
++// requests of a client from `origin` in a page whose outermost top-level
++// document is from `top_frame_origin` outright (kForceBlock). Preconnects,
++// which are not subject to Local Network Access checks, are skipped then.
++bool IsLocalNetworkTargetForceBlocked(
++    BrowserContext* browser_context,
++    const url::Origin& origin,
++    const std::optional<url::Origin>& top_frame_origin,
++    const GURL& url);
++
++// The top-level origin a shared or service worker with `storage_key` is
++// judged in for local network access: its own origin if it is first-party,
++// else the origin of its top-level site.
++url::Origin TopFrameOriginForStorageKey(const blink::StorageKey& storage_key);
++
+ }  // namespace content
+ 
+ #endif  // CONTENT_BROWSER_RENDERER_HOST_LOCAL_NETWORK_ACCESS_UTIL_H_
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+index 03cad34..688b3ea 100644
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -2249,7 +2249,26 @@ NavigationRequest::NavigationRequest(
+ #endif
+ 
+   if (NeedsUrlLoader() && common_params_->url.SchemeIsHTTPOrHTTPS()) {
+-    if (GetContentClient()->browser()->ShouldPreconnectNavigation(
++    // Preconnects are not subject to Local Network Access checks: none into
++    // the local network for an initiator whose local network requests the
++    // embedder blocks outright.
++    // The initiator of a top-level navigation is judged as a top-level
++    // document, as in BuildClientSecurityStateForNavigationFetch().
++    bool is_local_network_preconnect_blocked = false;
++    if (IsRendererInitiated() && GetInitiatorOrigin()) {
++      RenderFrameHostImpl* initiator_document =
++          GetInitiatorDocumentRenderFrameHost();
++      std::optional<url::Origin> initiator_top_frame_origin;
++      if (initiator_document && !frame_tree_node_->IsOutermostMainFrame()) {
++        initiator_top_frame_origin = initiator_document->GetOutermostMainFrame()
++                                         ->GetLastCommittedOrigin();
++      }
++      is_local_network_preconnect_blocked = IsLocalNetworkTargetForceBlocked(
++          controller->GetBrowserContext(), *GetInitiatorOrigin(),
++          initiator_top_frame_origin, common_params_->url);
++    }
++    if (!is_local_network_preconnect_blocked &&
++        GetContentClient()->browser()->ShouldPreconnectNavigation(
+             frame_tree_node_->current_frame_host()) &&
+         IsAllowedByConnectionAllowlist(/*is_redirect=*/false,
+                                        /*should_report=*/false)) {
+@@ -10129,10 +10148,18 @@ void NavigationRequest::UpdateLocalNetworkAccessRequestPolicy() {
+       frame_tree_node_->navigator().controller().GetBrowserContext();
+ 
+   url::Origin origin = GetOriginToCommit().value();
++  // The document is judged in the context of its outermost top-level
++  // document.
++  std::optional<url::Origin> top_frame_origin = origin;
++  if (RenderFrameHostImpl* parent = GetParentFrameOrOuterDocument()) {
++    top_frame_origin =
++        parent->GetOutermostMainFrame()->GetLastCommittedOrigin();
++  }
+   // TODO(crbug.com/452389539): Centralize these policy overrides.
+   ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+-      policy_override = client->ShouldOverrideLocalNetworkAccessRequestPolicy(
+-          context, origin);
++      policy_override =
++          client->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++              context, origin, top_frame_origin);
+ 
+   if (policy_override ==
+       ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
+@@ -10142,6 +10169,14 @@ void NavigationRequest::UpdateLocalNetworkAccessRequestPolicy() {
+     return;
+   }
+ 
++  if (policy_override ==
++      ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
++          kForceBlock) {
++    local_network_access_request_policy_ =
++        network::mojom::LocalNetworkAccessRequestPolicy::kBlock;
++    return;
++  }
++
+   const PolicyContainerPolicies& policies =
+       policy_container_builder_->FinalPolicies();
+ 
+@@ -11831,9 +11866,33 @@ NavigationRequest::BuildClientSecurityStateForNavigationFetch() {
+         return nullptr;
+       }
+ 
+-      return DeriveClientSecurityStateForRendererInitiatedNavigation(
+-          *GetInitiatorPolicyContainerPolicies(),
+-          LocalNetworkAccessRequestContext::kMainFrameNavigation);
++      network::mojom::ClientSecurityStatePtr state =
++          DeriveClientSecurityStateForRendererInitiatedNavigation(
++              *GetInitiatorPolicyContainerPolicies(),
++              LocalNetworkAccessRequestContext::kMainFrameNavigation);
++
++      // The embedder may block the local network requests of the initiator
++      // outright, e.g. a link or popup from a page on the internet to a
++      // router, also where a public name resolves to a private address.
++      // Main frame navigations are otherwise not subject to Local Network
++      // Access, so only kForceBlock applies here. The initiator is judged as
++      // a top-level document, like the new document it starts.
++      if (GetInitiatorOrigin()) {
++        if (GetContentClient()
++                ->browser()
++                ->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                    frame_tree_node_->navigator()
++                        .controller()
++                        .GetBrowserContext(),
++                    *GetInitiatorOrigin(),
++                    /*top_frame_origin=*/std::nullopt) ==
++            ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
++                kForceBlock) {
++          state->local_network_access_request_policy =
++              network::mojom::LocalNetworkAccessRequestPolicy::kBlock;
++        }
++      }
++      return state;
+     }
+     case FrameType::kSubframe: {
+       if (!GetInitiatorPolicyContainerPolicies()) {
+@@ -11853,10 +11912,22 @@ NavigationRequest::BuildClientSecurityStateForNavigationFetch() {
+         BrowserContext* context =
+             frame_tree_node_->navigator().controller().GetBrowserContext();
+         url::Origin origin = GetInitiatorOrigin().value();
++        // Judged in the context of the initiator's outermost top-level
++        // document, or else of the navigating frame's.
++        RenderFrameHostImpl* context_frame =
++            GetInitiatorDocumentRenderFrameHost();
++        if (!context_frame) {
++          context_frame = GetParentFrameOrOuterDocument();
++        }
++        std::optional<url::Origin> top_frame_origin;
++        if (context_frame) {
++          top_frame_origin =
++              context_frame->GetOutermostMainFrame()->GetLastCommittedOrigin();
++        }
+         ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+             policy_override =
+-                client->ShouldOverrideLocalNetworkAccessRequestPolicy(context,
+-                                                                      origin);
++                client->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                    context, origin, top_frame_origin);
+         state->local_network_access_request_policy =
+             OverrideLocalNetworkAccessPolicy(
+                 state->local_network_access_request_policy, policy_override);
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index d871778..9529263 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -3667,6 +3667,13 @@ const url::Origin& RenderFrameHostImpl::GetLastCommittedOrigin() const {
+   return last_committed_origin_;
+ }
+ 
++network::mojom::IPAddressSpace RenderFrameHostImpl::GetClientIPAddressSpace()
++    const {
++  return policy_container_host_
++             ? policy_container_host_->policies().ip_address_space
++             : network::mojom::IPAddressSpace::kUnknown;
++}
++
+ const GURL& RenderFrameHostImpl::GetInheritedBaseUrl() const {
+   return inherited_base_url_;
+ }
+@@ -6141,10 +6148,18 @@ void RenderFrameHostImpl::SetOriginDependentStateOfNewFrame(
+ 
+   // Apply private network request policy according to our new origin.
+   // TODO(crbug.com/452389539): Centralize these policy overrides.
++  // The initial empty document is judged in the context of its outermost
++  // top-level document.
+   switch (GetContentClient()
+               ->browser()
+-              ->ShouldOverrideLocalNetworkAccessRequestPolicy(
+-                  GetBrowserContext(), new_frame_origin)) {
++              ->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                  GetBrowserContext(), new_frame_origin,
++                  GetOutermostMainFrame()->GetLastCommittedOrigin())) {
++    case ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
++        kForceBlock:
++      local_network_access_request_policy_ =
++          network::mojom::LocalNetworkAccessRequestPolicy::kBlock;
++      break;
+     case ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
+         kForceAllow:
+       local_network_access_request_policy_ =
+@@ -15906,11 +15921,18 @@ network::mojom::ClientSecurityStatePtr
+ RenderFrameHostImpl::BuildClientSecurityStateForWorkers() const {
+   auto client_security_state = BuildClientSecurityState();
+ 
++  // Workers started by this document get the embedder's override for the
++  // document, judged in the context of its outermost top-level document.
+   client_security_state->local_network_access_request_policy =
+-      DeriveLocalNetworkAccessRequestPolicy(
+-          client_security_state->ip_address_space,
+-          client_security_state->is_web_secure_context,
+-          LocalNetworkAccessRequestContext::kWorker);
++      ApplyLocalNetworkAccessPolicyOverride(
++          GetProcess()->GetBrowserContext(), GetLastCommittedOrigin(),
++          const_cast<RenderFrameHostImpl*>(this)
++              ->GetOutermostMainFrame()
++              ->GetLastCommittedOrigin(),
++          DeriveLocalNetworkAccessRequestPolicy(
++              client_security_state->ip_address_space,
++              client_security_state->is_web_secure_context,
++              LocalNetworkAccessRequestContext::kWorker));
+ 
+   return client_security_state;
+ }
+diff --git a/content/browser/renderer_host/render_frame_host_impl.h b/content/browser/renderer_host/render_frame_host_impl.h
+index 02c11b3..bd63549 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -516,6 +516,7 @@ class CONTENT_EXPORT RenderFrameHostImpl
+   WebExposedIsolationLevel GetWebExposedIsolationLevel() override;
+   const GURL& GetLastCommittedURL() const override;
+   const url::Origin& GetLastCommittedOrigin() const override;
++  network::mojom::IPAddressSpace GetClientIPAddressSpace() const override;
+   const net::NetworkIsolationKey& GetNetworkIsolationKey() override;
+   const net::IsolationInfo& GetIsolationInfoForSubresources() override;
+   net::IsolationInfo GetPendingIsolationInfoForSubresources() override;
+diff --git a/content/browser/service_worker/service_worker_register_job.cc b/content/browser/service_worker/service_worker_register_job.cc
+index e3ea30f..41a2162 100644
+--- a/content/browser/service_worker/service_worker_register_job.cc
++++ b/content/browser/service_worker/service_worker_register_job.cc
+@@ -49,6 +49,24 @@
+ 
+ namespace content {
+ 
++namespace {
++
++// The Local Network Access policy for the script fetches of the service
++// worker with `key`: derived from its creator's policies, with the embedder's
++// override for the worker applied.
++network::mojom::LocalNetworkAccessRequestPolicy
++ScriptFetchLocalNetworkAccessPolicy(
++    BrowserContext* browser_context,
++    const blink::StorageKey& key,
++    const PolicyContainerPolicies& creator_policies) {
++  return ApplyLocalNetworkAccessPolicyOverride(
++      browser_context, key.origin(), TopFrameOriginForStorageKey(key),
++      DeriveLocalNetworkAccessRequestPolicy(
++          creator_policies, LocalNetworkAccessRequestContext::kWorker));
++}
++
++}  // namespace
++
+ typedef ServiceWorkerRegisterJobBase::RegistrationJobType RegistrationJobType;
+ 
+ ServiceWorkerRegisterJob::ServiceWorkerRegisterJob(
+@@ -567,9 +585,9 @@ void ServiceWorkerRegisterJob::StartScriptFetchForNewWorker(
+               creator_policy_container_policies_.cross_origin_embedder_policy,
+               creator_policy_container_policies_.is_web_secure_context,
+               creator_policy_container_policies_.ip_address_space,
+-              DeriveLocalNetworkAccessRequestPolicy(
+-                  creator_policy_container_policies_,
+-                  LocalNetworkAccessRequestContext::kWorker),
++              ScriptFetchLocalNetworkAccessPolicy(
++                  context_->wrapper()->browser_context(), key_,
++                  creator_policy_container_policies_),
+               creator_policy_container_policies_.document_isolation_policy),
+           creator_network_restrictions_id_);
+ 
+@@ -685,9 +703,9 @@ void ServiceWorkerRegisterJob::UpdateAndContinue() {
+               creator_policy_container_policies_.cross_origin_embedder_policy,
+               creator_policy_container_policies_.is_web_secure_context,
+               creator_policy_container_policies_.ip_address_space,
+-              DeriveLocalNetworkAccessRequestPolicy(
+-                  creator_policy_container_policies_,
+-                  LocalNetworkAccessRequestContext::kWorker),
++              ScriptFetchLocalNetworkAccessPolicy(
++                  context_->wrapper()->browser_context(), key_,
++                  creator_policy_container_policies_),
+               creator_policy_container_policies_.document_isolation_policy),
+           creator_network_restrictions_id_);
+   if (!loader_factory) {
+diff --git a/content/browser/service_worker/service_worker_version.cc b/content/browser/service_worker/service_worker_version.cc
+index 92559b9..ed1830e 100644
+--- a/content/browser/service_worker/service_worker_version.cc
++++ b/content/browser/service_worker/service_worker_version.cc
+@@ -2580,8 +2580,8 @@ ServiceWorkerVersion::BuildClientSecurityState() const {
+       url::Origin origin = key_.origin();
+       ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+           policy_override =
+-              client->ShouldOverrideLocalNetworkAccessRequestPolicy(
+-                  browser_context, origin);
++              client->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                  browser_context, origin, TopFrameOriginForStorageKey(key_));
+       local_network_access_request_policy = OverrideLocalNetworkAccessPolicy(
+           local_network_access_request_policy, policy_override);
+     }
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+index 969d280..4028657 100644
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -91,6 +91,7 @@
+ #include "content/browser/quota/quota_context.h"
+ #include "content/browser/renderer_host/frame_tree_node.h"
+ #include "content/browser/renderer_host/indexed_db_client_state_checker_factory.h"
++#include "content/browser/renderer_host/local_network_access_util.h"
+ #include "content/browser/renderer_host/navigation_request.h"
+ #include "content/browser/renderer_host/navigation_state_keep_alive.h"
+ #include "content/browser/service_worker/service_worker_client.h"
+@@ -942,6 +943,71 @@ LocalNetworkAccessResolution ResolveLocalNetworkAccess(
+   return {LocalNetworkAccessDecision::kBlock};
+ }
+ 
++// Whether the embedder blocks the local network requests of the client of
++// `context` outright (kForceBlock). Such clients are never granted local
++// network access and never prompted, also not for the platform permission.
++// `rfh` is the requesting document, if any.
++bool IsLocalNetworkAccessForceBlocked(
++    BrowserContext* browser_context,
++    const StoragePartitionImpl::URLLoaderNetworkContext& context,
++    RenderFrameHost* rfh) {
++  if (!browser_context) {
++    return false;
++  }
++  std::optional<url::Origin> origin;
++  std::optional<url::Origin> top_frame_origin;
++  if (rfh) {
++    origin = rfh->GetLastCommittedOrigin();
++    top_frame_origin = rfh->GetOutermostMainFrame()->GetLastCommittedOrigin();
++  } else if (const auto* worker_context =
++                 std::get_if<StoragePartitionImpl::URLLoaderNetworkContext::
++                                 SharedOrServiceWorkerContext>(
++                     &context.context())) {
++    origin = worker_context->worker_origin;
++    if (worker_context->storage_key) {
++      top_frame_origin =
++          TopFrameOriginForStorageKey(*worker_context->storage_key);
++    }
++  } else if (context.navigation_or_document()) {
++    // Navigations the page started, judged by their initiator. Navigations
++    // the user started are not affected.
++    NavigationRequest* request =
++        context.navigation_or_document()->GetNavigationRequest();
++    if (request && request->IsRendererInitiated()) {
++      origin = request->GetInitiatorOrigin();
++    }
++  }
++  return origin &&
++         GetContentClient()
++                 ->browser()
++                 ->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                     browser_context, *origin, top_frame_origin) ==
++             ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride::
++                 kForceBlock;
++}
++
++// Whether the client of `context` is known to be in the local network itself
++// (a document or navigation initiator loaded from a local or loopback
++// address, or a file: document). `rfh` is the requesting document, if any.
++bool IsLocalNetworkAccessClientLocal(
++    const StoragePartitionImpl::URLLoaderNetworkContext& context,
++    RenderFrameHost* rfh) {
++  network::mojom::IPAddressSpace space =
++      network::mojom::IPAddressSpace::kUnknown;
++  if (rfh) {
++    space = rfh->GetClientIPAddressSpace();
++  } else if (context.navigation_or_document()) {
++    NavigationRequest* request =
++        context.navigation_or_document()->GetNavigationRequest();
++    if (request && request->IsRendererInitiated() &&
++        request->GetInitiatorPolicyContainerPolicies()) {
++      space = request->GetInitiatorPolicyContainerPolicies()->ip_address_space;
++    }
++  }
++  return space == network::mojom::IPAddressSpace::kLocal ||
++         space == network::mojom::IPAddressSpace::kLoopback;
++}
++
+ }  // namespace
+ 
+ // Static.
+@@ -2268,6 +2334,16 @@ void StoragePartitionImpl::OnLocalNetworkAccessPermissionRequired(
+   }
+ 
+   LocalNetworkAccessResolution resolution = ResolveLocalNetworkAccess(context);
++
++  // No prompt, and no earlier grant, for clients the embedder blocks
++  // outright.
++  if (resolution.decision != LocalNetworkAccessDecision::kBlock &&
++      IsLocalNetworkAccessForceBlocked(browser_context_, context,
++                                       resolution.rfh)) {
++    std::move(callback).Run(network::mojom::LocalNetworkAccessResult::kDenied);
++    return;
++  }
++
+   switch (resolution.decision) {
+     case LocalNetworkAccessDecision::kBlock:
+       std::move(callback).Run(
+@@ -2439,6 +2515,17 @@ void StoragePartitionImpl::OnPlatformLocalNetworkPermissionRequired(
+     return;
+   }
+ 
++  // Never ask for the platform permission on behalf of clients the embedder
++  // blocks outright, unless they are in the local network themselves:
++  // kBlock still lets those reach local addresses, which may need the
++  // platform permission.
++  if (IsLocalNetworkAccessForceBlocked(browser_context_, context,
++                                       resolution.rfh) &&
++      !IsLocalNetworkAccessClientLocal(context, resolution.rfh)) {
++    std::move(callback).Run(/*granted=*/false);
++    return;
++  }
++
+   WebContents* web_contents = context.GetWebContents();
+   // `web_contents` may be null in the following cases:
+   // 1. Requests originating from background worker contexts (ServiceWorkers /
+diff --git a/content/browser/worker_host/dedicated_worker_host.cc b/content/browser/worker_host/dedicated_worker_host.cc
+index aadbcc0..25c0a5d 100644
+--- a/content/browser/worker_host/dedicated_worker_host.cc
++++ b/content/browser/worker_host/dedicated_worker_host.cc
+@@ -541,9 +541,14 @@ void DedicatedWorkerHost::DidStartScriptLoad(
+     ContentBrowserClient* client = GetContentClient()->browser();
+     BrowserContext* context = ancestor_render_frame_host->GetBrowserContext();
+     url::Origin origin = ancestor_render_frame_host->GetLastCommittedOrigin();
++    // The owner is judged in the context of its outermost top-level
++    // document.
+     ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+-        policy_override = client->ShouldOverrideLocalNetworkAccessRequestPolicy(
+-            context, origin);
++        policy_override =
++            client->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                context, origin,
++                ancestor_render_frame_host->GetOutermostMainFrame()
++                    ->GetLastCommittedOrigin());
+     worker_client_security_state_->local_network_access_request_policy =
+         OverrideLocalNetworkAccessPolicy(
+             worker_client_security_state_->local_network_access_request_policy,
+diff --git a/content/browser/worker_host/shared_worker_host.cc b/content/browser/worker_host/shared_worker_host.cc
+index e20a1d3..f10e47e 100644
+--- a/content/browser/worker_host/shared_worker_host.cc
++++ b/content/browser/worker_host/shared_worker_host.cc
+@@ -291,6 +291,15 @@ void SharedWorkerHost::Start(
+       worker_client_security_state_ =
+           DeriveClientSecurityState(creator_policy_container_host_->policies(),
+                                     LocalNetworkAccessRequestContext::kWorker);
++      // Like its policies, the embedder's override for the worker is the one
++      // for its creator.
++      worker_client_security_state_->local_network_access_request_policy =
++          ApplyLocalNetworkAccessPolicyOverride(
++              GetProcessHost()->GetBrowserContext(),
++              instance_.creator_storage_key().origin(),
++              TopFrameOriginForStorageKey(instance_.creator_storage_key()),
++              worker_client_security_state_
++                  ->local_network_access_request_policy);
+     } else {
+       // Create a maximally restricted client security state if the policy
+       // container is missing.
+@@ -350,8 +359,10 @@ void SharedWorkerHost::Start(
+     BrowserContext* context = GetProcessHost()->GetBrowserContext();
+     url::Origin origin = instance_.worker_storage_key().origin();
+     ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+-        policy_override = client->ShouldOverrideLocalNetworkAccessRequestPolicy(
+-            context, origin);
++        policy_override =
++            client->ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++                context, origin,
++                TopFrameOriginForStorageKey(instance_.worker_storage_key()));
+     worker_client_security_state_->local_network_access_request_policy =
+         OverrideLocalNetworkAccessPolicy(
+             worker_client_security_state_->local_network_access_request_policy,
+diff --git a/content/public/browser/content_browser_client.cc b/content/public/browser/content_browser_client.cc
+index 5f091c3..a8d592e 100644
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -1647,6 +1647,14 @@ ContentBrowserClient::ShouldOverrideLocalNetworkAccessRequestPolicy(
+   return LocalNetworkAccessRequestPolicyOverride::kDefault;
+ }
+ 
++ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
++ContentBrowserClient::ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++    BrowserContext* browser_context,
++    const url::Origin& origin,
++    const std::optional<url::Origin>& top_frame_origin) {
++  return ShouldOverrideLocalNetworkAccessRequestPolicy(browser_context, origin);
++}
++
+ bool ContentBrowserClient::IsJitDisabledForSite(BrowserContext* browser_context,
+                                                 const GURL& site_url) {
+   return false;
+diff --git a/content/public/browser/content_browser_client.h b/content/public/browser/content_browser_client.h
+index 180542e..7c00526 100644
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -2809,6 +2809,10 @@ class CONTENT_EXPORT ContentBrowserClient {
+     kBlockInsteadOfWarn,
+     kWarnInsteadOfBlock,
+     kDefault,
++    // Blocks every request of the client to a less public address space
++    // (network::mojom::LocalNetworkAccessRequestPolicy::kBlock), whatever the
++    // feature state, and never asks for the local network permission.
++    kForceBlock,
+   };
+ 
+   // Returns whether and how we should override the default local network
+@@ -2823,6 +2827,17 @@ class CONTENT_EXPORT ContentBrowserClient {
+   ShouldOverrideLocalNetworkAccessRequestPolicy(BrowserContext* browser_context,
+                                                 const url::Origin& origin);
+ 
++  // Like ShouldOverrideLocalNetworkAccessRequestPolicy(), for a client
++  // (document or worker) from |origin| in a page whose outermost top-level
++  // document is from |top_frame_origin| (std::nullopt if unknown). Called
++  // for documents, navigations and workers alike. The default implementation
++  // ignores |top_frame_origin|.
++  virtual LocalNetworkAccessRequestPolicyOverride
++  ShouldOverrideLocalNetworkAccessRequestPolicyInContext(
++      BrowserContext* browser_context,
++      const url::Origin& origin,
++      const std::optional<url::Origin>& top_frame_origin);
++
+   // Whether the JIT should be disabled for the given |browser_context| and
+   // |site_url|. Pass an empty GURL for |site_url| to get the default JIT policy
+   // for the current |browser_context|.
+diff --git a/content/public/browser/render_frame_host.h b/content/public/browser/render_frame_host.h
+index 64232af..4967f56 100644
+--- a/content/public/browser/render_frame_host.h
++++ b/content/public/browser/render_frame_host.h
+@@ -33,6 +33,7 @@
+ #include "services/network/public/cpp/connection_allowlist.h"
+ #include "services/network/public/cpp/cross_origin_embedder_policy.h"
+ #include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
++#include "services/network/public/mojom/ip_address_space.mojom-forward.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-forward.h"
+ #include "services/network/public/mojom/web_sandbox_flags.mojom-forward.h"
+ #include "third_party/blink/public/common/dom/dom_node_id.h"
+@@ -568,6 +569,11 @@ class CONTENT_EXPORT RenderFrameHost : public IPC::Listener {
+   // Returns the last committed origin of this RenderFrameHost.
+   virtual const url::Origin& GetLastCommittedOrigin() const = 0;
+ 
++  // Returns the IP address space of the current document as a client of
++  // Local Network Access (https://wicg.github.io/local-network-access/), i.e.
++  // where it was loaded from, or kUnknown if no document has committed yet.
++  virtual network::mojom::IPAddressSpace GetClientIPAddressSpace() const = 0;
++
+   // Returns the network isolation key used for subresources from the currently
+   // committed navigation. It's set on commit and does not change until the next
+   // navigation is committed.

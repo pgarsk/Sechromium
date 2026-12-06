@@ -14,7 +14,22 @@
 #       IDR_SECHROMIUM_ADBLOCK_RULESET_VERSION, e.g. "20261203-0123456789ab"
 #       (browser re-indexes the ruleset only when this changes)
 #   $SRC_DIR/chrome/browser/resources/sechromium_adblock/SOURCES.txt
-#       list URLs, checksums and licenses (not compiled in; for attribution)
+#       list URLs and checksums (not compiled in; included in the source
+#       archive below)
+#   $SRC_DIR/chrome/browser/resources/sechromium_adblock/README.chromium
+#   $SRC_DIR/chrome/browser/resources/sechromium_adblock/NOTICE.*.txt
+#   $SRC_DIR/chrome/browser/resources/sechromium_adblock/LICENSE.*.txt
+#       authors, licenses and modification notice of each list, read by
+#       tools/licenses/licenses.py for chrome://credits
+#       (patches/sechromium/adblock/05-filter-list-credits.patch); the
+#       license texts are copied from filters/licenses/
+#   $SRC_DIR/chrome/browser/resources/sechromium_adblock/filterlists-source.tar.xz
+#       the unmodified lists, this script, the preprocessor, the converted
+#       filter list and the notices (not compiled in; scripts/build.sh
+#       publishes it next to the APK)
+#
+# A list URL without a known license notice (see classify_list_url) makes the
+# script fail before anything is downloaded.
 #
 # Usage:
 #   scripts/build-filterlists.sh [options] [SRC_DIR [OUT_DIR]]
@@ -46,10 +61,15 @@
 #   NINJA                ninja command used to build the converter (default:
 #                        autoninja if available, else ninja)
 #   SECHROMIUM_MIN_RULES fail if fewer rules than this survive (default 10000)
-#   SOURCE_DATE_EPOCH    if set, used for the date part of the version
+#   SECHROMIUM_SOURCE_URL where the filter list source archive is published,
+#                        named in the notices (default:
+#                        https://github.com/pgarsk/Sechromium/releases)
+#   SOURCE_DATE_EPOCH    if set, used for the date part of the version and for
+#                        the file times in the source archive
 #   TMPDIR               where the temporary work directory is created
 #
-# Requirements: bash, curl, python3 (>= 3.8), sha256sum, coreutils.
+# Requirements: bash, curl, python3 (>= 3.8), sha256sum, coreutils, GNU tar,
+# xz.
 
 set -euo pipefail
 
@@ -67,6 +87,197 @@ log() {
 
 usage() {
   sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'
+}
+
+# Replaces file $1 with stdin only if the content differs, so that ninja does
+# not rebuild chrome://credits or resources.pak for an unchanged file.
+write_if_changed() {
+  local dest="$1"
+  cat >"$dest.tmp"
+  if cmp -s "$dest.tmp" "$dest"; then
+    rm -f "$dest.tmp"
+  else
+    mv -f "$dest.tmp" "$dest"
+  fi
+}
+
+# Prints the license family of filter list URL $1: easylist, uassets or pgl.
+# write_license_notices() has a notice for each family; a list from any other
+# source cannot be bundled until a notice for it is added there.
+classify_list_url() {
+  case "$1" in
+    https://easylist.to/easylist/*)
+      echo easylist ;;
+    https://ublockorigin.github.io/uAssets/* | \
+      https://raw.githubusercontent.com/uBlockOrigin/uAssets/*)
+      echo uassets ;;
+    https://pgl.yoyo.org/adservers/*)
+      echo pgl ;;
+    *)
+      die "no license notice known for $1; add one to classify_list_url() and write_license_notices()" ;;
+  esac
+}
+
+# Writes README.chromium, the NOTICE.*.txt files and the LICENSE.*.txt files
+# it names into $DEST_DIR, for the lists given as arguments 2..n. Files of
+# list families that are not used are removed. tools/licenses/licenses.py
+# shows every README.chromium entry with "Shipped: yes" in chrome://credits,
+# with the contents of its license files as the license text.
+# $1: ruleset version (YYYYMMDD-<hash>), or "" for the empty placeholder.
+write_license_notices() {
+  local version="$1"
+  shift
+  local divider="-------------------- DEPENDENCY DIVIDER --------------------"
+
+  if [[ -z "$version" ]]; then
+    rm -f "$DEST_DIR"/NOTICE.*.txt "$DEST_DIR"/LICENSE.*.txt
+    # Present for the GN input of //components/resources:about_credits;
+    # "Shipped: no" keeps it out of chrome://credits.
+    printf '%s\n' \
+      "Name: Sechromium ad blocker filter lists" \
+      "URL: https://github.com/pgarsk/Sechromium" \
+      "Version: none (empty placeholder ruleset)" \
+      "License: N/A" \
+      "Shipped: no" |
+      write_if_changed "$DEST_DIR/README.chromium"
+    return
+  fi
+
+  local url family easylist_urls=() uassets_urls=() pgl_urls=()
+  for url in "$@"; do
+    family="$(classify_list_url "$url")"
+    case "$family" in
+      easylist) easylist_urls+=("$url") ;;
+      uassets) uassets_urls+=("$url") ;;
+      pgl) pgl_urls+=("$url") ;;
+    esac
+  done
+
+  local mod_date="${version:0:4}-${version:4:2}-${version:6:2}"
+  local modified="Modified by Sechromium on $mod_date (ruleset version $version):
+scripts/build-filterlists.sh converted these lists into the Chromium
+subresource filter ruleset that is compiled into this browser. Only network
+rules that the subresource filter can enforce were kept; cosmetic,
+scriptlet, redirect and other unsupported rules were removed and the
+remaining rules were normalized."
+  local source_note="Source: the unmodified lists used for this ruleset, the conversion
+script and the converted filter list are published with each Sechromium
+release at
+  $SOURCE_URL
+(file Sechromium-<version>-filterlists-source.tar.xz). Current versions of
+the lists are available from the URLs above."
+  local entries=() need_gpl=0 need_cc=0 entry
+
+  if [[ ${#easylist_urls[@]} -gt 0 ]]; then
+    need_gpl=1
+    need_cc=1
+    {
+      echo "EasyList filter lists"
+      echo "Authors: The EasyList authors (https://easylist.to/)"
+      echo
+      echo "Dual licensed under the GNU General Public License version 3 or (at"
+      echo "your option) any later version, and the Creative Commons"
+      echo "Attribution-ShareAlike 3.0 Unported license or (at your option) any"
+      echo "later version (https://easylist.to/pages/licence.html). Both license"
+      echo "texts follow this notice."
+      echo
+      echo "Lists used:"
+      printf '  %s\n' "${easylist_urls[@]}"
+      echo
+      echo "$modified"
+      echo "This modified version is provided under the same licenses."
+      echo
+      echo "$source_note"
+    } | write_if_changed "$DEST_DIR/NOTICE.easylist.txt"
+    printf -v entry '%s\n' \
+      "Name: EasyList filter lists" \
+      "URL: https://easylist.to/" \
+      "Version: $version" \
+      "License: GPL-3.0-or-later, CC-BY-SA-3.0" \
+      "License File: NOTICE.easylist.txt, LICENSE.GPL-3.0.txt, LICENSE.CC-BY-SA-3.0.txt" \
+      "Shipped: yes"
+    entries+=("$entry")
+  else
+    rm -f "$DEST_DIR/NOTICE.easylist.txt"
+  fi
+
+  if [[ ${#uassets_urls[@]} -gt 0 ]]; then
+    need_gpl=1
+    {
+      echo "uBlock Origin filter lists (uAssets)"
+      echo "Authors: The uBlock Origin uAssets contributors"
+      echo "(https://github.com/uBlockOrigin/uAssets)"
+      echo
+      echo "Licensed under the GNU General Public License version 3"
+      echo "(https://github.com/uBlockOrigin/uAssets/blob/master/LICENSE). The"
+      echo "license text follows this notice."
+      echo
+      echo "Lists used:"
+      printf '  %s\n' "${uassets_urls[@]}"
+      echo
+      echo "$modified"
+      echo "This modified version is provided under the same license."
+      echo
+      echo "$source_note"
+    } | write_if_changed "$DEST_DIR/NOTICE.uassets.txt"
+    printf -v entry '%s\n' \
+      "Name: uBlock Origin filter lists (uAssets)" \
+      "URL: https://github.com/uBlockOrigin/uAssets" \
+      "Version: $version" \
+      "License: GPL-3.0" \
+      "License File: NOTICE.uassets.txt, LICENSE.GPL-3.0.txt" \
+      "Shipped: yes"
+    entries+=("$entry")
+  else
+    rm -f "$DEST_DIR/NOTICE.uassets.txt"
+  fi
+
+  if [[ ${#pgl_urls[@]} -gt 0 ]]; then
+    {
+      echo "Peter Lowe's Ad and tracking server list"
+      echo "Author: Peter Lowe (https://pgl.yoyo.org/adservers/)"
+      echo
+      echo "No license text is published for this list. It is included with"
+      echo "attribution to its author; see https://pgl.yoyo.org/adservers/ for"
+      echo "the author's terms."
+      echo
+      echo "Lists used:"
+      printf '  %s\n' "${pgl_urls[@]}"
+      echo
+      echo "$modified"
+      echo
+      echo "$source_note"
+    } | write_if_changed "$DEST_DIR/NOTICE.pgl.txt"
+    printf -v entry '%s\n' \
+      "Name: Peter Lowe's Ad and tracking server list" \
+      "URL: https://pgl.yoyo.org/adservers/" \
+      "Version: $version" \
+      "License: Unknown (no license text published)" \
+      "License File: NOTICE.pgl.txt" \
+      "Shipped: yes"
+    entries+=("$entry")
+  else
+    rm -f "$DEST_DIR/NOTICE.pgl.txt"
+  fi
+
+  if [[ "$need_gpl" -eq 1 ]]; then
+    write_if_changed "$DEST_DIR/LICENSE.GPL-3.0.txt" <"$LICENSES_DIR/GPL-3.0.txt"
+  else
+    rm -f "$DEST_DIR/LICENSE.GPL-3.0.txt"
+  fi
+  if [[ "$need_cc" -eq 1 ]]; then
+    write_if_changed "$DEST_DIR/LICENSE.CC-BY-SA-3.0.txt" <"$LICENSES_DIR/CC-BY-SA-3.0.txt"
+  else
+    rm -f "$DEST_DIR/LICENSE.CC-BY-SA-3.0.txt"
+  fi
+
+  local i
+  {
+    for i in "${!entries[@]}"; do
+      [[ "$i" -eq 0 ]] || echo "$divider"
+      printf '%s' "${entries[$i]}"
+    done
+  } | write_if_changed "$DEST_DIR/README.chromium"
 }
 
 LISTS_FILE="${LISTS_FILE:-$REPO_DIR/filters/lists.txt}"
@@ -140,6 +351,10 @@ grep -q 'IDR_SECHROMIUM_ADBLOCK_RULESET' "$SRC_DIR/chrome/browser/browser_resour
 
 DEST_DIR="$SRC_DIR/chrome/browser/resources/sechromium_adblock"
 mkdir -p "$DEST_DIR"
+# License texts copied next to the ruleset for the notices.
+LICENSES_DIR="$REPO_DIR/filters/licenses"
+# Where the filter list source archive is published (named in the notices).
+SOURCE_URL="${SECHROMIUM_SOURCE_URL:-https://github.com/pgarsk/Sechromium/releases}"
 
 # --- Placeholder mode ---------------------------------------------------------
 if [[ "$EMPTY" -eq 1 ]]; then
@@ -149,6 +364,8 @@ if [[ "$EMPTY" -eq 1 ]]; then
     "Sechromium ad blocker ruleset: EMPTY PLACEHOLDER (build-filterlists.sh --empty)." \
     "No filter lists are bundled; the built-in ad blocker has no rules." \
     >"$DEST_DIR/SOURCES.txt"
+  rm -f "$DEST_DIR/filterlists-source.tar.xz"
+  write_license_notices ""
   log "wrote empty placeholder ruleset to $DEST_DIR"
   exit 0
 fi
@@ -156,7 +373,29 @@ fi
 command -v curl >/dev/null 2>&1 || die "curl not found"
 command -v python3 >/dev/null 2>&1 || die "python3 not found"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
+command -v tar >/dev/null 2>&1 || die "tar not found"
+command -v xz >/dev/null 2>&1 || die "xz not found"
 [[ -f "$LISTS_FILE" ]] || die "lists file not found: $LISTS_FILE"
+
+# --- List URLs ----------------------------------------------------------------
+URLS=()
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  # Trim leading/trailing whitespace.
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  [[ -z "$line" || "$line" == \#* ]] && continue
+  [[ "$line" =~ ^https://[^[:space:]]+$ ]] || die "invalid entry in $LISTS_FILE (https:// URLs only): $line"
+  URLS+=("$line")
+done <"$LISTS_FILE"
+[[ ${#URLS[@]} -gt 0 ]] || die "no URLs in $LISTS_FILE"
+# Every bundled list needs a license notice: check before building the
+# converter and downloading anything.
+for url in "${URLS[@]}"; do
+  classify_list_url "$url" >/dev/null
+done
+[[ -s "$LICENSES_DIR/GPL-3.0.txt" && -s "$LICENSES_DIR/CC-BY-SA-3.0.txt" ]] ||
+  die "license texts missing in $LICENSES_DIR"
 
 # --- Converter ----------------------------------------------------------------
 if [[ -z "$CONVERTER" ]]; then
@@ -214,18 +453,6 @@ CURL_ARGS=(--fail --silent --show-error --location
   --max-filesize 52428800 --user-agent 'Mozilla/5.0 (filter list fetch)')
 
 # --- Download -----------------------------------------------------------------
-URLS=()
-while IFS= read -r line || [[ -n "$line" ]]; do
-  line="${line%$'\r'}"
-  # Trim leading/trailing whitespace.
-  line="${line#"${line%%[![:space:]]*}"}"
-  line="${line%"${line##*[![:space:]]}"}"
-  [[ -z "$line" || "$line" == \#* ]] && continue
-  [[ "$line" =~ ^https://[^[:space:]]+$ ]] || die "invalid entry in $LISTS_FILE (https:// URLs only): $line"
-  URLS+=("$line")
-done <"$LISTS_FILE"
-[[ ${#URLS[@]} -gt 0 ]] || die "no URLs in $LISTS_FILE"
-
 MANIFEST="$WORK_DIR/manifest.tsv"
 : >"$MANIFEST"
 i=0
@@ -688,15 +915,40 @@ printf '%s\n' "$VERSION" >"$DEST_DIR/ruleset_version.txt"
   echo "Ruleset version: $VERSION"
   echo "Ruleset sha256:  $RULESET_SHA ($RULE_COUNT rules)"
   echo
-  echo "The ruleset is derived from the following lists. EasyList and"
-  echo "EasyPrivacy are dual licensed under GPLv3 and CC BY-SA 3.0; the uBlock"
-  echo "Origin filter lists (uAssets) are licensed under GPLv3; Peter Lowe's"
-  echo "list is provided under the terms at https://pgl.yoyo.org/adservers/."
+  echo "The ruleset is derived from the following lists. Authors, licenses"
+  echo "and the modification notice of each list: README.chromium and"
+  echo "NOTICE.*.txt next to the ruleset (shown in chrome://credits)."
   echo
   while IFS=$'\t' read -r file url; do
     printf '%s  sha256=%s\n' "$url" "$(sha256sum "$file" | cut -c1-64)"
   done <"$MANIFEST"
 } >"$DEST_DIR/SOURCES.txt"
+
+# --- License notices and source archive ---------------------------------------
+write_license_notices "$VERSION" "${URLS[@]}"
+
+# The exact input of this ruleset: the unmodified lists (and their !#include
+# files) as downloaded, the preprocessor, the converted filter list fed to
+# ruleset_converter, the list of URLs, this script and the notices with the
+# license texts. Not compiled in; scripts/build.sh publishes it next to the
+# APK.
+ARCHIVE_DIR="$WORK_DIR/archive"
+ARCHIVE_ROOT="$ARCHIVE_DIR/filterlists-source-$VERSION"
+mkdir -p "$ARCHIVE_ROOT"
+cp -R "$DL_DIR" "$ARCHIVE_ROOT/lists"
+cp "$TOOL_DIR/preprocess.py" "$LISTS_FILE" "$DEST_DIR/SOURCES.txt" \
+  "$DEST_DIR/README.chromium" "$DEST_DIR"/NOTICE.*.txt "$DEST_DIR"/LICENSE.*.txt \
+  "$ARCHIVE_ROOT/"
+cp "$COMBINED" "$ARCHIVE_ROOT/converted-filter-list.txt"
+cp "${BASH_SOURCE[0]}" "$ARCHIVE_ROOT/build-filterlists.sh"
+awk -F'\t' -v OFS='\t' -v d="$DL_DIR/" \
+  'index($1, d) == 1 { $1 = "lists/" substr($1, length(d) + 1) } { print }' \
+  "$MANIFEST" >"$ARCHIVE_ROOT/manifest.tsv"
+tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 \
+  --numeric-owner --mode='u+rwX,go+rX,go-w' -C "$ARCHIVE_DIR" \
+  -cf - "filterlists-source-$VERSION" |
+  xz -T1 >"$DEST_DIR/filterlists-source.tar.xz.tmp"
+mv -f "$DEST_DIR/filterlists-source.tar.xz.tmp" "$DEST_DIR/filterlists-source.tar.xz"
 
 log "wrote $DEST_DIR/unindexed_ruleset.pb ($(wc -c <"$DEST_DIR/unindexed_ruleset.pb") bytes)"
 log "ruleset version $VERSION"

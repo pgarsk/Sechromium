@@ -1,0 +1,152 @@
+Sechromium privacy, part 9: report UTC as the time zone to web content.
+
+Adds the runtime feature FingerprintingTimezoneUtc (status stable, so
+blink::features::kFingerprintingTimezoneUtc is enabled by default and can be
+disabled with --disable-features or chrome://flags#fingerprinting-timezone-utc).
+When on, TimeZoneController sets ICU's default time zone to "UTC" in every
+renderer process before the first V8 isolate is created and does not
+subscribe to the browser's TimeZoneMonitor. Date, Intl, Temporal and the
+stepping defaults of date and time inputs therefore see UTC in windows,
+iframes, workers and worklets, and device time zone changes are not passed
+on. document.lastModified, which is formatted through the C library and not
+ICU, is formatted in UTC as well. DevTools time zone emulation still works
+and returns to UTC when cleared.
+
+The browser process keeps the device time zone, so native Android UI
+(history, downloads, the native date and time pickers) shows local time.
+chrome:// pages rendered in renderer processes show UTC.
+
+diff --git a/chrome/browser/sechromium_flag_entries.h b/chrome/browser/sechromium_flag_entries.h
+index 81ad29e..0df959e 100644
+--- a/chrome/browser/sechromium_flag_entries.h
++++ b/chrome/browser/sechromium_flag_entries.h
+@@ -38,4 +38,12 @@
+      kOsAll,
+      FEATURE_VALUE_TYPE(
+          blink::features::kFingerprintingHardwareConcurrencyNoise)},
++    {"fingerprinting-timezone-utc",
++     "Report UTC as the time zone to websites",
++     "Web content (Date, Intl, Temporal, document.lastModified) uses UTC as "
++     "the local time zone, and changes of the device time zone are not "
++     "passed on. The browser interface keeps the device time zone. "
++     "Sechromium flag.",
++     kOsAll,
++     FEATURE_VALUE_TYPE(blink::features::kFingerprintingTimezoneUtc)},
+ #endif  // CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_
+diff --git a/third_party/blink/renderer/core/dom/document.cc b/third_party/blink/renderer/core/dom/document.cc
+index 41f6c32..ca5a498 100644
+--- a/third_party/blink/renderer/core/dom/document.cc
++++ b/third_party/blink/renderer/core/dom/document.cc
+@@ -7184,7 +7184,13 @@ std::optional<base::Time> Document::lastModifiedTime() const {
+ String Document::lastModified() const {
+   base::Time time = lastModifiedTime().value_or(base::Time::Now());
+   base::Time::Exploded exploded;
+-  time.LocalExplode(&exploded);
++  // base::Time::LocalExplode() uses the C library's time zone, which is the
++  // device time zone and bypasses ICU. Use UTC to match Date and Intl.
++  if (RuntimeEnabledFeatures::FingerprintingTimezoneUtcEnabled()) {
++    time.UTCExplode(&exploded);
++  } else {
++    time.LocalExplode(&exploded);
++  }
+   return String(base::StringPrintf(
+       "%02d/%02d/%04d %02d:%02d:%02d", exploded.month, exploded.day_of_month,
+       exploded.year, exploded.hour, exploded.minute, exploded.second));
+diff --git a/third_party/blink/renderer/core/timezone/timezone_controller.cc b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+index 270c78b..bb95dbe 100644
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -68,6 +68,16 @@ String GetCurrentTimezoneId() {
+   return GetTimezoneId(*timezone.get());
+ }
+ 
++// Time zone reported to web content while FingerprintingTimezoneUtc is
++// enabled. "UTC" rather than "GMT": V8 reports "GMT" as "+00:00" in
++// Intl.DateTimeFormat().resolvedOptions().timeZone, whereas "UTC" is reported
++// as "UTC" there and in Temporal.Now.timeZoneId().
++constexpr char kForcedTimezoneId[] = "UTC";
++
++bool IsTimezoneForcedToUtc() {
++  return RuntimeEnabledFeatures::FingerprintingTimezoneUtcEnabled();
++}
++
+ void DispatchTimeZoneChangeEventToFrames() {
+   if (!RuntimeEnabledFeatures::TimeZoneChangeEventEnabled())
+     return;
+@@ -96,6 +106,11 @@ void NotifyTimezoneChangeOnMainThread() {
+ 
+ TimeZoneController::TimeZoneController() {
+   DCHECK(IsMainThread());
++  if (IsTimezoneForcedToUtc()) {
++    // Clearing a DevTools time zone override restores this value.
++    host_timezone_id_ = String(kForcedTimezoneId);
++    return;
++  }
+   if (!base::FeatureList::IsEnabled(kLazyBlinkTimezoneInit)) {
+     host_timezone_id_ = GetCurrentTimezoneId();
+   }
+@@ -110,6 +125,21 @@ void TimeZoneController::Init() {
+       base::FeatureList::IsEnabled(features::kWebUIBypassMojoConnections)) {
+     return;
+   }
++  if (IsTimezoneForcedToUtc()) {
++    // Use UTC for all web content in this renderer process (windows, workers,
++    // worklets) and do not subscribe to host time zone changes. This runs
++    // from CoreInitializer::Initialize(), before any V8 isolate is created,
++    // so V8 needs no DateTimeConfigurationChangeNotification(): every
++    // isolate's date cache reads the ICU default time zone on first use.
++    std::unique_ptr<icu::TimeZone> utc(icu::TimeZone::createTimeZone(
++        icu::UnicodeString(kForcedTimezoneId, -1, US_INV)));
++    CHECK(utc);
++    CHECK(*utc != icu::TimeZone::getUnknown());
++    icu::TimeZone::adoptDefault(utc.release());
++    // Create the controller on the main thread, with UTC as the host zone.
++    instance();
++    return;
++  }
+   // monitor must not use HeapMojoRemote. TimeZoneController is not managed by
+   // Oilpan. monitor is only used to bind receiver_ here and never used
+   // again.
+@@ -251,6 +281,11 @@ bool TimeZoneController::SetIcuTimeZoneAndNotifyV8(const String& timezone_id) {
+ void TimeZoneController::OnTimeZoneChange(const String& timezone_id) {
+   DCHECK(IsMainThread());
+ 
++  // Host time zone changes are not exposed while UTC is forced.
++  if (IsTimezoneForcedToUtc()) {
++    return;
++  }
++
+   base::AutoLock locker(instance().lock_);
+ 
+   // Remember requested timezone id so we can set it when timezone
+diff --git a/third_party/blink/renderer/core/timezone/timezone_controller.h b/third_party/blink/renderer/core/timezone/timezone_controller.h
+index 3a64ead..b42e508 100644
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.h
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.h
+@@ -18,6 +18,8 @@ namespace blink {
+ // An instance of TimeZoneController manages renderer time zone. It listens to
+ // the host system time zone change notifications from the browser and when
+ // received, updates the default ICU time zone and notifies V8 and workers.
++// While the FingerprintingTimezoneUtc runtime feature is enabled, the host
++// time zone is fixed to UTC and host notifications are not subscribed to.
+ //
+ // Time zone override mode allows clients to temporarily override host system
+ // time zone with the one specified by the client. The client can change the
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 2c2bfcc..0603ee5 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3331,6 +3331,13 @@
+       name: "FingerprintingWebGLReadPixelsNoise",
+       status: "stable",
+     },
++    {
++      // Sechromium: renderers use UTC as the local time zone for all web
++      // content (Date, Intl, Temporal, document.lastModified) and ignore
++      // host time zone changes.
++      name: "FingerprintingTimezoneUtc",
++      status: "stable",
++    },
+     {
+       name: "Fledge",
+       public: true,

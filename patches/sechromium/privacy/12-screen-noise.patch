@@ -1,0 +1,614 @@
+Sechromium privacy, part 12: per-site screen size and color depth.
+
+Adds the runtime feature FingerprintingScreenNoise (status stable, so
+blink::features::kFingerprintingScreenNoise is enabled by default and can be
+disabled with --disable-features or chrome://flags#fingerprinting-screen-noise).
+When on, the longer side of the screen is reported 0 to 40 CSS pixels larger
+than it is. The amount comes from the per-session, per-top-level-site seed of
+part 3 (noise domain kScreen = 4), so all frames of a page agree, values are
+stable for a site within a session and differ between sites and sessions.
+
+The new helper FingerprintingScreen (core/frame) is the single code path for
+all web-exposed screen geometry, so the values stay consistent:
+
+- screen.width/height/availWidth/availHeight (and ScreenDetailed, which
+  inherits Screen::GetRect()): the screen rect grows along its longer axis;
+  the available rect and the root window rect grow by the same amount when
+  they reach the far edge of the screen, so a full-screen window keeps
+  filling the reported screen and no rect leaves it. Origins never move, so
+  availLeft/availTop and screenX/screenY stay real.
+- window.outerWidth/outerHeight use the same adjusted window rect.
+- The device-width, device-height and device-aspect-ratio media features
+  (matchMedia, CSS, preload scanner) use new MediaValues accessors
+  WebExposedDeviceWidth/Height() that return the adjusted size, while
+  DeviceWidth/Height() stay real for resolving the initial viewport.
+- screen.colorDepth/pixelDepth always report 24 and the color media feature
+  reports 8 bits per component, so 10-bit displays are not revealed.
+
+The shorter side stays real because the layout viewport of
+width=device-width pages (innerWidth, 100vw, the width media feature) equals
+it in portrait, and layout, innerWidth/innerHeight, visualViewport and
+devicePixelRatio are not changed. The delta always goes to the longer side,
+so the reported screen rotates consistently. In landscape on devices whose
+content spans the whole display width, and in fullscreen, innerWidth or
+innerHeight can still equal the real longer side.
+
+The seed is cached per LocalDOMWindow and reset when the window's storage
+key changes, so media query evaluation does not hash on every call.
+diff --git a/chrome/browser/sechromium_flag_entries.h b/chrome/browser/sechromium_flag_entries.h
+index be75b5d..dc632a4 100644
+--- a/chrome/browser/sechromium_flag_entries.h
++++ b/chrome/browser/sechromium_flag_entries.h
+@@ -55,6 +55,13 @@
+      "keeps its language. Sechromium flag.",
+      kOsAll,
+      FEATURE_VALUE_TYPE(blink::features::kFingerprintingLanguageEnUs)},
++    {"fingerprinting-screen-noise",
++     "Enable screen size fingerprint deception",
++     "Reports a per-site, per-session screen size whose longer side is up to "
++     "40 CSS pixels larger than the real one, with matching available screen "
++     "size, window size and device-width/height media queries, and a color "
++     "depth of 24. The page layout is not changed. Sechromium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kFingerprintingScreenNoise)},
+     {"netinfo-constant-type",
+      "Hide the connection type from websites",
+      "navigator.connection.type always reports \"unknown\" and downlinkMax "
+diff --git a/third_party/blink/renderer/core/css/media_query_evaluator.cc b/third_party/blink/renderer/core/css/media_query_evaluator.cc
+index 304fd4e..12098e2 100644
+--- a/third_party/blink/renderer/core/css/media_query_evaluator.cc
++++ b/third_party/blink/renderer/core/css/media_query_evaluator.cc
+@@ -499,8 +499,8 @@ static bool DeviceAspectRatioMediaFeatureEval(const MediaQueryExpValue& value,
+                                               MediaQueryOperator op,
+                                               const MediaValues& media_values) {
+   if (value.IsValid()) {
+-    return CompareAspectRatioValue(value, media_values.DeviceWidth(),
+-                                   media_values.DeviceHeight(), op,
++    return CompareAspectRatioValue(value, media_values.WebExposedDeviceWidth(),
++                                   media_values.WebExposedDeviceHeight(), op,
+                                    media_values);
+   }
+ 
+@@ -653,7 +653,7 @@ static bool DeviceHeightMediaFeatureEval(const MediaQueryExpValue& value,
+                                          const MediaValues& media_values) {
+   if (value.IsValid()) {
+     return ComputeLengthAndCompare(value, op, media_values,
+-                                   media_values.DeviceHeight());
++                                   media_values.WebExposedDeviceHeight());
+   }
+ 
+   // ({,min-,max-}device-height)
+@@ -666,7 +666,7 @@ static bool DeviceWidthMediaFeatureEval(const MediaQueryExpValue& value,
+                                         const MediaValues& media_values) {
+   if (value.IsValid()) {
+     return ComputeLengthAndCompare(value, op, media_values,
+-                                   media_values.DeviceWidth());
++                                   media_values.WebExposedDeviceWidth());
+   }
+ 
+   // ({,min-,max-}device-width)
+diff --git a/third_party/blink/renderer/core/css/media_values.cc b/third_party/blink/renderer/core/css/media_values.cc
+index 8d4c988..71c9b2f 100644
+--- a/third_party/blink/renderer/core/css/media_values.cc
++++ b/third_party/blink/renderer/core/css/media_values.cc
+@@ -16,6 +16,7 @@
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/element.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/frame/fingerprinting_screen.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/local_frame_view.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+@@ -30,6 +31,7 @@
+ #include "third_party/blink/renderer/platform/widget/frame_widget.h"
+ #include "ui/base/mojom/window_show_state.mojom-blink.h"
+ #include "ui/display/screen_info.h"
++#include "ui/gfx/geometry/size.h"
+ 
+ namespace blink {
+ 
+@@ -186,6 +188,36 @@ int MediaValues::CalculateDeviceHeight(LocalFrame* frame) {
+   return device_height;
+ }
+ 
++namespace {
++
++// Returns the screen size as exposed to the window of `frame`, scaled like
++// CalculateDeviceWidth() and CalculateDeviceHeight() scale the real one.
++gfx::Size WebExposedDeviceSize(LocalFrame* frame) {
++  DCHECK(frame && frame->View() && frame->GetSettings() && frame->GetPage());
++  const display::ScreenInfo& screen_info =
++      frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
++  gfx::Size size = FingerprintingScreen::AdjustRect(
++                       frame->DomWindow(), screen_info, screen_info.rect)
++                       .size();
++  if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
++    size = gfx::Size(static_cast<int>(lroundf(size.width() *
++                                              screen_info.device_scale_factor)),
++                     static_cast<int>(lroundf(
++                         size.height() * screen_info.device_scale_factor)));
++  }
++  return size;
++}
++
++}  // namespace
++
++int MediaValues::CalculateWebExposedDeviceWidth(LocalFrame* frame) {
++  return WebExposedDeviceSize(frame).width();
++}
++
++int MediaValues::CalculateWebExposedDeviceHeight(LocalFrame* frame) {
++  return WebExposedDeviceSize(frame).height();
++}
++
+ bool MediaValues::CalculateStrictMode(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetDocument());
+@@ -213,6 +245,11 @@ int MediaValues::CalculateColorBitsPerComponent(LocalFrame* frame) {
+   if (screen_info.is_monochrome) {
+     return 0;
+   }
++  // Sechromium: match screen.colorDepth (24), see FingerprintingScreen.
++  if (FingerprintingScreen::ReportsDefaultColorDepth() &&
++      screen_info.depth_per_component > 0) {
++    return 8;
++  }
+   return screen_info.depth_per_component;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/css/media_values.h b/third_party/blink/renderer/core/css/media_values.h
+index c3e49cd..b309993 100644
+--- a/third_party/blink/renderer/core/css/media_values.h
++++ b/third_party/blink/renderer/core/css/media_values.h
+@@ -67,6 +67,12 @@ class CORE_EXPORT MediaValues : public GarbageCollected<MediaValues>,
+   virtual std::optional<double> Height() const { return ViewportHeight(); }
+   virtual int DeviceWidth() const = 0;
+   virtual int DeviceHeight() const = 0;
++  // Sechromium: the device size that the device-width, device-height and
++  // device-aspect-ratio media features compare against. It matches
++  // window.screen (see FingerprintingScreen), while DeviceWidth() and
++  // DeviceHeight() stay real for resolving the initial viewport.
++  virtual int WebExposedDeviceWidth() const { return DeviceWidth(); }
++  virtual int WebExposedDeviceHeight() const { return DeviceHeight(); }
+   virtual float DevicePixelRatio() const = 0;
+   virtual bool DeviceSupportsHDR() const = 0;
+   virtual int ColorBitsPerComponent() const = 0;
+@@ -229,6 +235,8 @@ class CORE_EXPORT MediaValues : public GarbageCollected<MediaValues>,
+   static float CalculateLineHeight(LocalFrame*);
+   static int CalculateDeviceWidth(LocalFrame*);
+   static int CalculateDeviceHeight(LocalFrame*);
++  static int CalculateWebExposedDeviceWidth(LocalFrame*);
++  static int CalculateWebExposedDeviceHeight(LocalFrame*);
+   static bool CalculateStrictMode(LocalFrame*);
+   static float CalculateDevicePixelRatio(LocalFrame*);
+   static bool CalculateDeviceSupportsHDR(LocalFrame*);
+diff --git a/third_party/blink/renderer/core/css/media_values_cached.cc b/third_party/blink/renderer/core/css/media_values_cached.cc
+index 0294d2b..663e728 100644
+--- a/third_party/blink/renderer/core/css/media_values_cached.cc
++++ b/third_party/blink/renderer/core/css/media_values_cached.cc
+@@ -38,6 +38,10 @@ MediaValuesCached::MediaValuesCachedData::MediaValuesCachedData(
+         MediaValues::CalculateDynamicViewportHeight(frame);
+     device_width = MediaValues::CalculateDeviceWidth(frame);
+     device_height = MediaValues::CalculateDeviceHeight(frame);
++    web_exposed_device_width_delta =
++        MediaValues::CalculateWebExposedDeviceWidth(frame) - device_width;
++    web_exposed_device_height_delta =
++        MediaValues::CalculateWebExposedDeviceHeight(frame) - device_height;
+     device_pixel_ratio = MediaValues::CalculateDevicePixelRatio(frame);
+     device_supports_hdr = MediaValues::CalculateDeviceSupportsHDR(frame);
+     color_bits_per_component =
+@@ -225,6 +229,14 @@ int MediaValuesCached::DeviceHeight() const {
+   return data_.device_height;
+ }
+ 
++int MediaValuesCached::WebExposedDeviceWidth() const {
++  return data_.device_width + data_.web_exposed_device_width_delta;
++}
++
++int MediaValuesCached::WebExposedDeviceHeight() const {
++  return data_.device_height + data_.web_exposed_device_height_delta;
++}
++
+ float MediaValuesCached::DevicePixelRatio() const {
+   return data_.device_pixel_ratio;
+ }
+diff --git a/third_party/blink/renderer/core/css/media_values_cached.h b/third_party/blink/renderer/core/css/media_values_cached.h
+index 75ee5e1..48b6b43 100644
+--- a/third_party/blink/renderer/core/css/media_values_cached.h
++++ b/third_party/blink/renderer/core/css/media_values_cached.h
+@@ -38,6 +38,9 @@ class CORE_EXPORT MediaValuesCached final : public MediaValues {
+     double dynamic_viewport_height = 0;
+     int device_width = 0;
+     int device_height = 0;
++    // Sechromium: WebExposedDeviceWidth/Height() minus device_width/height.
++    int web_exposed_device_width_delta = 0;
++    int web_exposed_device_height_delta = 0;
+     float device_pixel_ratio = 1.0;
+     bool device_supports_hdr = false;
+     int color_bits_per_component = 24;
+@@ -96,6 +99,8 @@ class CORE_EXPORT MediaValuesCached final : public MediaValues {
+ 
+   int DeviceWidth() const override;
+   int DeviceHeight() const override;
++  int WebExposedDeviceWidth() const override;
++  int WebExposedDeviceHeight() const override;
+   float DevicePixelRatio() const override;
+   bool DeviceSupportsHDR() const override;
+   int ColorBitsPerComponent() const override;
+diff --git a/third_party/blink/renderer/core/css/media_values_dynamic.cc b/third_party/blink/renderer/core/css/media_values_dynamic.cc
+index b0caa1b..de01c35 100644
+--- a/third_party/blink/renderer/core/css/media_values_dynamic.cc
++++ b/third_party/blink/renderer/core/css/media_values_dynamic.cc
+@@ -176,6 +176,14 @@ int MediaValuesDynamic::DeviceHeight() const {
+   return CalculateDeviceHeight(frame_);
+ }
+ 
++int MediaValuesDynamic::WebExposedDeviceWidth() const {
++  return CalculateWebExposedDeviceWidth(frame_);
++}
++
++int MediaValuesDynamic::WebExposedDeviceHeight() const {
++  return CalculateWebExposedDeviceHeight(frame_);
++}
++
+ float MediaValuesDynamic::DevicePixelRatio() const {
+   return CalculateDevicePixelRatio(frame_);
+ }
+diff --git a/third_party/blink/renderer/core/css/media_values_dynamic.h b/third_party/blink/renderer/core/css/media_values_dynamic.h
+index f21ba62..88d73cf 100644
+--- a/third_party/blink/renderer/core/css/media_values_dynamic.h
++++ b/third_party/blink/renderer/core/css/media_values_dynamic.h
+@@ -26,6 +26,8 @@ class CORE_EXPORT MediaValuesDynamic : public MediaValues {
+ 
+   int DeviceWidth() const override;
+   int DeviceHeight() const override;
++  int WebExposedDeviceWidth() const override;
++  int WebExposedDeviceHeight() const override;
+   float DevicePixelRatio() const override;
+   bool DeviceSupportsHDR() const override;
+   int ColorBitsPerComponent() const override;
+diff --git a/third_party/blink/renderer/core/frame/build.gni b/third_party/blink/renderer/core/frame/build.gni
+index dd08971..7cbe99b 100644
+--- a/third_party/blink/renderer/core/frame/build.gni
++++ b/third_party/blink/renderer/core/frame/build.gni
+@@ -68,6 +68,8 @@ blink_core_sources_frame = [
+   "permissions_policy_violation_report_body.h",
+   "find_in_page.cc",
+   "find_in_page.h",
++  "fingerprinting_screen.cc",
++  "fingerprinting_screen.h",
+   "frame.cc",
+   "frame.h",
+   "frame_client.h",
+diff --git a/third_party/blink/renderer/core/frame/fingerprinting_screen.cc b/third_party/blink/renderer/core/frame/fingerprinting_screen.cc
+new file mode 100644
+index 0000000..605caa5
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/fingerprinting_screen.cc
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/frame/fingerprinting_screen.h"
++
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/page/chrome_client.h"
++#include "third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++#include "ui/display/screen_info.h"
++
++namespace blink {
++
++// static
++gfx::Rect FingerprintingScreen::AdjustRect(
++    const LocalDOMWindow* window,
++    const display::ScreenInfo& screen_info,
++    const gfx::Rect& rect) {
++  if (!window || !RuntimeEnabledFeatures::FingerprintingScreenNoiseEnabled()) {
++    return rect;
++  }
++  const gfx::Rect& screen_rect = screen_info.rect;
++  if (rect.IsEmpty() || screen_rect.IsEmpty()) {
++    return rect;
++  }
++  const int delta = FingerprintingNoise::ScreenLongSideDelta(
++      window->FingerprintingScreenSeed());
++  if (delta <= 0) {
++    return rect;
++  }
++  gfx::Rect result = rect;
++  if (screen_rect.height() >= screen_rect.width()) {
++    if (rect.bottom() >= screen_rect.bottom()) {
++      result.set_height(rect.height() + delta);
++    }
++  } else if (rect.right() >= screen_rect.right()) {
++    result.set_width(rect.width() + delta);
++  }
++  return result;
++}
++
++// static
++gfx::Rect FingerprintingScreen::RootWindowRect(LocalFrame& frame) {
++  ChromeClient& chrome_client = frame.GetChromeClient();
++  const gfx::Rect window_rect = chrome_client.RootWindowRect(frame);
++  if (!RuntimeEnabledFeatures::FingerprintingScreenNoiseEnabled()) {
++    return window_rect;
++  }
++  return AdjustRect(frame.DomWindow(), chrome_client.GetScreenInfo(frame),
++                    window_rect);
++}
++
++// static
++bool FingerprintingScreen::ReportsDefaultColorDepth() {
++  return RuntimeEnabledFeatures::FingerprintingScreenNoiseEnabled();
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/frame/fingerprinting_screen.h b/third_party/blink/renderer/core/frame/fingerprinting_screen.h
+new file mode 100644
+index 0000000..26f8b8b
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/fingerprinting_screen.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_FINGERPRINTING_SCREEN_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_FINGERPRINTING_SCREEN_H_
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace display {
++struct ScreenInfo;
++}  // namespace display
++
++namespace blink {
++
++class LocalDOMWindow;
++class LocalFrame;
++
++// Sechromium: screen geometry as exposed to the web.
++//
++// With FingerprintingScreenNoise, the longer side of the screen is reported up
++// to FingerprintingNoise::kMaxScreenLongSideDelta CSS pixels longer than it
++// is. The delta is derived from the kScreen seed of the window, so it is
++// stable for a top-level site within a browser session and identical in all
++// frames of a page, but differs between sites and sessions.
++//
++// The shorter side stays real: on mobile, the layout viewport of
++// width=device-width pages (innerWidth, 100vw, the width media feature) equals
++// it in portrait, and layout is not changed. The delta always goes to the
++// longer side, so the reported screen rotates consistently (the landscape
++// width equals the portrait height).
++//
++// Rects that reach the far edge of the screen along its longer axis (the
++// available area and a window that fills the screen) grow by the same amount,
++// so that they keep filling the reported screen, and every rect inside the
++// real screen stays inside the reported one. Origins never move, so
++// screen.availLeft/availTop and window.screenX/screenY stay real.
++//
++// screen.width/height/avail*, ScreenDetailed, window.outerWidth/outerHeight
++// and the device-width, device-height and device-aspect-ratio media features
++// all go through this class.
++class CORE_EXPORT FingerprintingScreen {
++  STATIC_ONLY(FingerprintingScreen);
++
++ public:
++  // Returns `rect` (`screen_info.rect`, `screen_info.available_rect` or the
++  // rect of a window on that screen, in DIPs) as exposed to `window`.
++  static gfx::Rect AdjustRect(const LocalDOMWindow* window,
++                              const display::ScreenInfo& screen_info,
++                              const gfx::Rect& rect);
++
++  // Returns the root window rect of `frame` (window.outerWidth/outerHeight) as
++  // exposed to script.
++  static gfx::Rect RootWindowRect(LocalFrame& frame);
++
++  // Returns whether screen.colorDepth and the color media feature report the
++  // common 24 bits (8 bits per component) instead of the real value.
++  static bool ReportsDefaultColorDepth();
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_FINGERPRINTING_SCREEN_H_
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+index 3c8005e..25b48ba 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -85,6 +85,7 @@
+ #include "third_party/blink/renderer/core/events/page_transition_event.h"
+ #include "third_party/blink/renderer/core/events/pop_state_event.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
++#include "third_party/blink/renderer/core/execution_context/fingerprinting_seed.h"
+ #include "third_party/blink/renderer/core/execution_context/window_agent.h"
+ #include "third_party/blink/renderer/core/frame/bar_prop.h"
+ #include "third_party/blink/renderer/core/frame/crash_report_context.h"
+@@ -94,6 +95,7 @@
+ #include "third_party/blink/renderer/core/frame/dom_visual_viewport.h"
+ #include "third_party/blink/renderer/core/frame/event_handler_registry.h"
+ #include "third_party/blink/renderer/core/frame/external.h"
++#include "third_party/blink/renderer/core/frame/fingerprinting_screen.h"
+ #include "third_party/blink/renderer/core/frame/frame_console.h"
+ #include "third_party/blink/renderer/core/frame/history.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+@@ -1711,12 +1713,14 @@ int LocalDOMWindow::outerHeight() const {
+   }
+ 
+   ChromeClient& chrome_client = page->GetChromeClient();
++  // Sechromium: per-site window size, see FingerprintingScreen.
++  const gfx::Rect window_rect = FingerprintingScreen::RootWindowRect(*frame);
+   if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     return static_cast<int>(
+-        lroundf(chrome_client.RootWindowRect(*frame).height() *
++        lroundf(window_rect.height() *
+                 chrome_client.GetScreenInfo(*frame).device_scale_factor));
+   }
+-  int height = chrome_client.RootWindowRect(*frame).height();
++  int height = window_rect.height();
+   if (document() && document()->TextScaleMetaTagPresent()) {
+     height = static_cast<int>(lroundf(
+         height * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+@@ -1743,12 +1747,14 @@ int LocalDOMWindow::outerWidth() const {
+   }
+ 
+   ChromeClient& chrome_client = page->GetChromeClient();
++  // Sechromium: per-site window size, see FingerprintingScreen.
++  const gfx::Rect window_rect = FingerprintingScreen::RootWindowRect(*frame);
+   if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     return static_cast<int>(
+-        lroundf(chrome_client.RootWindowRect(*frame).width() *
++        lroundf(window_rect.width() *
+                 chrome_client.GetScreenInfo(*frame).device_scale_factor));
+   }
+-  int width = chrome_client.RootWindowRect(*frame).width();
++  int width = window_rect.width();
+   if (document() && document()->TextScaleMetaTagPresent()) {
+     width = static_cast<int>(lroundf(
+         width * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+@@ -2751,6 +2757,15 @@ ukm::SourceId LocalDOMWindow::UkmSourceID() const {
+ 
+ void LocalDOMWindow::SetStorageKey(const BlinkStorageKey& storage_key) {
+   storage_key_ = storage_key;
++  fingerprinting_screen_seed_.reset();
++}
++
++uint64_t LocalDOMWindow::FingerprintingScreenSeed() const {
++  if (!fingerprinting_screen_seed_) {
++    fingerprinting_screen_seed_ =
++        FingerprintingSeedFor(this, FingerprintingNoiseDomain::kScreen);
++  }
++  return *fingerprinting_screen_seed_;
+ }
+ 
+ bool LocalDOMWindow::IsPaymentRequestTokenActive() const {
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.h b/third_party/blink/renderer/core/frame/local_dom_window.h
+index b58d38a..789caff 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.h
++++ b/third_party/blink/renderer/core/frame/local_dom_window.h
+@@ -28,6 +28,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_LOCAL_DOM_WINDOW_H_
+ 
+ #include <memory>
++#include <optional>
+ 
+ #include "base/task/single_thread_task_runner.h"
+ #include "services/metrics/public/cpp/ukm_recorder.h"
+@@ -525,6 +526,11 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
+   const BlinkStorageKey& GetStorageKey() const { return storage_key_; }
+   void SetStorageKey(const BlinkStorageKey& storage_key);
+ 
++  // Sechromium: the FingerprintingNoiseDomain::kScreen seed of this window
++  // (see FingerprintingSeedFor()), computed once per storage key, because
++  // media query evaluation reads it repeatedly (see FingerprintingScreen).
++  uint64_t FingerprintingScreenSeed() const;
++
+   // Returns a token used to retrieve state associated with this LocalWindow in
+   // the browser process. This should be passed to navigations started from this
+   // LocalWindow. The InitiatorStateToken remains valid as long as:
+@@ -754,6 +760,9 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
+   // The storage key for this LocalDomWindow.
+   BlinkStorageKey storage_key_;
+ 
++  // Cache for FingerprintingScreenSeed(); reset when the storage key changes.
++  mutable std::optional<uint64_t> fingerprinting_screen_seed_;
++
+   // Fire "online" and "offline" events.
+   Member<NetworkStateObserver> network_state_observer_;
+ 
+diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
+index ed50289..e7f4bae 100644
+--- a/third_party/blink/renderer/core/frame/screen.cc
++++ b/third_party/blink/renderer/core/frame/screen.cc
+@@ -32,6 +32,7 @@
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/event_target_names.h"
++#include "third_party/blink/renderer/core/frame/fingerprinting_screen.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+@@ -106,7 +107,8 @@ unsigned Screen::colorDepth() const {
+   // https://drafts.csswg.org/cssom-view/#dom-screen-colordepth
+   unsigned unknown_color_depth = 24u;
+ 
+-  if (!DomWindow()) {
++  // Sechromium: always report the common value, see FingerprintingScreen.
++  if (!DomWindow() || FingerprintingScreen::ReportsDefaultColorDepth()) {
+     return unknown_color_depth;
+   }
+   return GetScreenInfo().depth == 0
+@@ -174,7 +176,10 @@ gfx::Rect Screen::GetRect(bool available) const {
+     return gfx::Rect();
+   LocalFrame* frame = DomWindow()->GetFrame();
+   const display::ScreenInfo& screen_info = GetScreenInfo();
+-  gfx::Rect rect = available ? screen_info.available_rect : screen_info.rect;
++  // Sechromium: per-site screen size, see FingerprintingScreen.
++  gfx::Rect rect = FingerprintingScreen::AdjustRect(
++      DomWindow(), screen_info,
++      available ? screen_info.available_rect : screen_info.rect);
+   if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk())
+     return gfx::ScaleToRoundedRect(rect, screen_info.device_scale_factor);
+   if (frame->GetDocument() && frame->GetDocument()->TextScaleMetaTagPresent()) {
+diff --git a/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.cc b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.cc
+index b159566..c8ae56f 100644
+--- a/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.cc
++++ b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.cc
+@@ -190,4 +190,10 @@ unsigned FingerprintingNoise::HardwareConcurrency(uint64_t seed,
+   return 2u + static_cast<unsigned>(Mix64(seed) % (real_value - 1u));
+ }
+ 
++// static
++int FingerprintingNoise::ScreenLongSideDelta(uint64_t seed) {
++  return static_cast<int>(Mix64(seed) %
++                          static_cast<uint64_t>(kMaxScreenLongSideDelta + 1));
++}
++
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h
+index cd3719f..6bd5f05 100644
+--- a/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h
++++ b/third_party/blink/renderer/platform/fingerprinting/fingerprinting_noise.h
+@@ -23,6 +23,7 @@ enum class FingerprintingNoiseDomain : uint8_t {
+   kWebGL = 1,
+   kAudio = 2,
+   kHardwareConcurrency = 3,
++  kScreen = 4,
+ };
+ 
+ // Sechromium: deterministic ("farbled") fingerprinting noise.
+@@ -83,6 +84,13 @@ class PLATFORM_EXPORT FingerprintingNoise {
+ 
+   // Returns a value in [2, real_value] (or `real_value` if it is <= 2).
+   static unsigned HardwareConcurrency(uint64_t seed, unsigned real_value);
++
++  // The largest value ScreenLongSideDelta() returns, in CSS pixels.
++  static constexpr int kMaxScreenLongSideDelta = 40;
++
++  // Returns a value in [0, kMaxScreenLongSideDelta] that is added to the
++  // longer side of the reported screen size.
++  static int ScreenLongSideDelta(uint64_t seed);
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 2cbd5b0..00cd7c0 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3346,6 +3346,12 @@
+       name: "FingerprintingLanguageEnUs",
+       status: "stable",
+     },
++    {
++      // Sechromium: per-site screen size (longer side), with matching window
++      // size and device-width/height media queries, and a color depth of 24.
++      name: "FingerprintingScreenNoise",
++      status: "stable",
++    },
+     {
+       name: "Fledge",
+       public: true,

@@ -139,7 +139,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.apk_artifact }}
-          path: ${{ env.WORK_DIR }}/dist/Sechromium-${{ inputs.version }}-arm64.apk
+          path: |
+            ${{ env.WORK_DIR }}/dist/Sechromium-${{ inputs.version }}-arm64.apk
+            ${{ env.WORK_DIR }}/dist/Sechromium-${{ inputs.version }}-filterlists-source.tar.xz
           if-no-files-found: error
           retention-days: 14
 

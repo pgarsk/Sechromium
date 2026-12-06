@@ -1,0 +1,440 @@
+Sechromium privacy, part 10: report en-US as the language to web content.
+
+Adds the runtime feature FingerprintingLanguageEnUs (status stable, so
+blink::features::kFingerprintingLanguageEnUs is enabled by default and can be
+disabled with --disable-features or chrome://flags#fingerprinting-language-en-us).
+The feature is read in the browser process only. When on:
+
+- ReduceAcceptLanguageUtils::GetWebExposedLanguageList() returns "en-US,en"
+  instead of the user's language list. Every web-facing consumer of the
+  language list goes through it: RendererPreferences.accept_languages
+  (navigator.language(s) in frames, dedicated, shared and service workers),
+  the Accept-Language default of the profile network contexts
+  ("en-US,en;q=0.9", the value of a default en-US installation), the
+  speculation-rules prefetch network context, loading-predictor prefetches,
+  GetAcceptLangs() (signed exchanges, prefetch loaders, default speech
+  recognition language) and ReduceAcceptLanguageService when
+  reduce-accept-language is enabled. Network contexts created without a
+  ProfileNetworkContextService use the same value.
+- Renderers are launched with --lang=en-US, which sets their ICU default
+  locale (Intl, toLocaleString(), localeCompare(), time zone names in
+  Date.prototype.toString()) and Blink's default language.
+- Renderers launched with --lang=en-US get the en-US locale .pak files, so
+  built-in page strings (form validation messages, file input labels, media
+  controls, network error pages) do not reveal the UI language. If the en-US
+  files cannot be opened, the browser's own locale files are used.
+- The default text encoding of web content is windows-1252, the en-US
+  default, instead of the localized default.
+
+The browser process keeps the user's locale, language preferences and UI
+strings, so the Android app UI, native pickers, menus and interstitials stay
+in the user's language.
+
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 41d8758..5816b88 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -380,6 +380,7 @@
+ #include "content/public/browser/network_service_instance.h"
+ #include "content/public/browser/permission_controller.h"
+ #include "content/public/browser/permission_descriptor_util.h"
++#include "content/public/browser/reduce_accept_language_utils.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/security_principal.h"
+@@ -423,6 +424,7 @@
+ #include "net/base/url_util.h"
+ #include "net/cookies/cookie_setting_override.h"
+ #include "net/cookies/site_for_cookies.h"
++#include "net/http/http_util.h"
+ #include "net/ssl/client_cert_store.h"
+ #include "net/ssl/ssl_cert_request_info.h"
+ #include "net/ssl/ssl_private_key.h"
+@@ -463,6 +465,7 @@
+ #include "ui/base/page_transition_types.h"
+ #include "ui/base/resource/resource_bundle.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/base/ui_base_switches.h"
+ #include "ui/base/window_open_disposition.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/color/color_provider_key.h"
+@@ -3385,7 +3388,10 @@ std::string ChromeContentBrowserClient::GetApplicationLocale() {
+ std::string ChromeContentBrowserClient::GetAcceptLangs(
+     content::BrowserContext* context) {
+   Profile* profile = Profile::FromBrowserContext(context);
+-  return profile->GetPrefs()->GetString(language::prefs::kAcceptLanguages);
++  // Used for web-facing requests and defaults only (signed exchanges,
++  // prefetch, the default speech recognition language).
++  return content::ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++      profile->GetPrefs()->GetString(language::prefs::kAcceptLanguages));
+ }
+ 
+ gfx::ImageSkia ChromeContentBrowserClient::GetDefaultFavicon() {
+@@ -4791,7 +4797,13 @@ void ChromeContentBrowserClient::OverrideWebPreferences(
+       prefs->GetInteger(prefs::kWebKitMinimumLogicalFontSize);
+ #endif
+ 
+-  web_prefs->default_encoding = prefs->GetString(prefs::kDefaultCharset);
++  // The localized default encoding is visible to web content (for example
++  // document.characterSet of pages without a declared charset), so use the
++  // en-US default when web content must see en-US.
++  web_prefs->default_encoding =
++      base::FeatureList::IsEnabled(blink::features::kFingerprintingLanguageEnUs)
++          ? std::string("windows-1252")
++          : prefs->GetString(prefs::kDefaultCharset);
+ 
+   web_prefs->dom_paste_enabled =
+       prefs->GetBoolean(prefs::kWebKitDomPasteEnabled);
+@@ -5412,7 +5424,16 @@ void ChromeContentBrowserClient::GetAdditionalMappedFilesForChildProcess(
+     }
+   }
+ 
+-  GetMappedLocalePacksForChildProcess(mappings);
++  // Renderers get the locale .pak that matches the --lang they were launched
++  // with, so built-in page strings (form validation messages, file input
++  // labels, media controls, error pages) agree with their ICU default locale
++  // and do not reveal the UI language. Other child processes keep the user's
++  // locale.
++  GetMappedLocalePacksForChildProcess(
++      mappings,
++      /*use_en_us=*/command_line.GetSwitchValueASCII(switches::kProcessType) ==
++              switches::kRendererProcess &&
++          command_line.GetSwitchValueASCII(switches::kLang) == "en-US");
+ 
+   base::FilePath app_data_path;
+   base::PathService::Get(base::DIR_ANDROID_APP_DATA, &app_data_path);
+@@ -7287,7 +7308,16 @@ void ChromeContentBrowserClient::ConfigureNetworkContextParams(
+   } else {
+     // Set default params.
+     network_context_params->user_agent = GetUserAgent();
+-    network_context_params->accept_language = GetApplicationLocale();
++    // With kFingerprintingLanguageEnUs, GetWebExposedLanguageList() returns
++    // the fixed en-US list and ignores its argument, so the UI locale does
++    // not reach the header. Otherwise the upstream default is kept.
++    network_context_params->accept_language =
++        base::FeatureList::IsEnabled(
++            blink::features::kFingerprintingLanguageEnUs)
++            ? net::HttpUtil::GenerateAcceptLanguageHeader(
++                  content::ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++                      std::string()))
++            : GetApplicationLocale();
+   }
+ }
+ 
+diff --git a/chrome/browser/chrome_content_browser_client_android.cc b/chrome/browser/chrome_content_browser_client_android.cc
+index 8df401e..7551378 100644
+--- a/chrome/browser/chrome_content_browser_client_android.cc
++++ b/chrome/browser/chrome_content_browser_client_android.cc
+@@ -21,9 +21,11 @@
+ 
+ // Helper function for GetAdditionalMappedFilesForChildProcess().
+ void GetMappedLocalePacksForChildProcess(
+-    content::PosixFileDescriptorInfo* mappings) {
++    content::PosixFileDescriptorInfo* mappings,
++    bool use_en_us) {
+   const std::vector<ui::ResourceBundle::FdAndRegion>& locale_paks =
+-      ui::GetLocalePaks();
++      use_en_us && !ui::GetEnUsLocalePaks().empty() ? ui::GetEnUsLocalePaks()
++                                                    : ui::GetLocalePaks();
+   // We can have up to 4 locale paks here: WebView-gendered,
+   // non-WebView-gendered, WebView-fallback, and non-WebView-fallback. The
+   // "fallback" paks are for the default gender, and will be read from if a
+diff --git a/chrome/browser/chrome_content_browser_client_android.h b/chrome/browser/chrome_content_browser_client_android.h
+index 37f3dc9..66f33ef 100644
+--- a/chrome/browser/chrome_content_browser_client_android.h
++++ b/chrome/browser/chrome_content_browser_client_android.h
+@@ -11,8 +11,12 @@ namespace content {
+ class PosixFileDescriptorInfo;
+ }  // namespace content
+ 
++// Shares the locale .pak files with a child process. If `use_en_us` is true,
++// the en-US .pak files are shared instead of those of the browser's locale
++// (falling back to the latter if the en-US files cannot be opened).
+ void GetMappedLocalePacksForChildProcess(
+-    content::PosixFileDescriptorInfo* mappings);
++    content::PosixFileDescriptorInfo* mappings,
++    bool use_en_us);
+ 
+ // Returns whether navigation to a content:// URI is allowed in Chrome on
+ // Android. Blocks navigations to unexported (android:exported="false") content
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index 7f7438f..d58ca0a 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -711,10 +711,11 @@ void ProfileNetworkContextService::OnThirdPartyCookieBlockingChanged(
+ 
+ std::string ProfileNetworkContextService::ComputeAcceptLanguage() const {
+   return ComputeAcceptLanguageFromPref(
+-      content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
+-          profile_->IsOffTheRecord() ? language::GetIncognitoLanguageList(
+-                                           pref_accept_language_.GetValue())
+-                                     : pref_accept_language_.GetValue()));
++      content::ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++          content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
++              profile_->IsOffTheRecord() ? language::GetIncognitoLanguageList(
++                                               pref_accept_language_.GetValue())
++                                         : pref_accept_language_.GetValue())));
+ }
+ 
+ void ProfileNetworkContextService::UpdateReferrersEnabled() {
+diff --git a/chrome/browser/predictors/perform_network_context_prefetch.cc b/chrome/browser/predictors/perform_network_context_prefetch.cc
+index 3cbb84b..1436680 100644
+--- a/chrome/browser/predictors/perform_network_context_prefetch.cc
++++ b/chrome/browser/predictors/perform_network_context_prefetch.cc
+@@ -210,6 +210,8 @@ std::string ComputeAcceptLanguageHeaderValue(const url::Origin& page_origin,
+       language_pref = *as_string;
+     }
+   }
++  language_pref = content::ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++      language_pref);
+ 
+   // TODO(crbug.com/342445996): If we decide to support incognito mode, we
+   // should set `language_pref` to language::GetFirstLanguage(language_pref) in
+diff --git a/chrome/browser/preloading/prefetch/prefetch_service/chrome_prefetch_service_delegate.cc b/chrome/browser/preloading/prefetch/prefetch_service/chrome_prefetch_service_delegate.cc
+index e2e06ca..13f0b58 100644
+--- a/chrome/browser/preloading/prefetch/prefetch_service/chrome_prefetch_service_delegate.cc
++++ b/chrome/browser/preloading/prefetch/prefetch_service/chrome_prefetch_service_delegate.cc
+@@ -20,6 +20,7 @@
+ #include "components/search_engines/template_url_service.h"
+ #include "components/unified_consent/url_keyed_data_collection_consent_helper.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/public/browser/reduce_accept_language_utils.h"
+ #include "content/public/browser/web_contents.h"
+ #include "google_apis/google_api_keys.h"
+ #include "net/http/http_util.h"
+@@ -36,7 +37,8 @@ ChromePrefetchServiceDelegate::~ChromePrefetchServiceDelegate() = default;
+ 
+ std::string ChromePrefetchServiceDelegate::GetAcceptLanguageHeader() {
+   return net::HttpUtil::GenerateAcceptLanguageHeader(
+-      profile_->GetPrefs()->GetString(language::prefs::kAcceptLanguages));
++      content::ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++          profile_->GetPrefs()->GetString(language::prefs::kAcceptLanguages)));
+ }
+ 
+ GURL ChromePrefetchServiceDelegate::GetDefaultPrefetchProxyHost() {
+diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
+index 1186e59..a78281d 100644
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -102,10 +102,12 @@ std::vector<std::string> GetLocalIpsAllowedUrls(
+ 
+ std::string GetLanguageListForProfile(Profile* profile,
+                                       const std::string& language_list) {
+-  return content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
+-      profile->IsOffTheRecord()
+-          ? language::GetIncognitoLanguageList(language_list)
+-          : language_list);
++  // This list becomes navigator.language(s) in frames and workers.
++  return content::ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++      content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
++          profile->IsOffTheRecord()
++              ? language::GetIncognitoLanguageList(language_list)
++              : language_list));
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/sechromium_flag_entries.h b/chrome/browser/sechromium_flag_entries.h
+index 0df959e..656aaa2 100644
+--- a/chrome/browser/sechromium_flag_entries.h
++++ b/chrome/browser/sechromium_flag_entries.h
+@@ -46,4 +46,13 @@
+      "Sechromium flag.",
+      kOsAll,
+      FEATURE_VALUE_TYPE(blink::features::kFingerprintingTimezoneUtc)},
++    {"fingerprinting-language-en-us",
++     "Report en-US as the language to websites",
++     "Websites see en-US as the user's language: Accept-Language, "
++     "navigator.language(s), the Intl and toLocaleString() default locale, "
++     "the default text encoding and built-in page texts such as form "
++     "validation messages and network error pages. The browser interface "
++     "keeps its language. Sechromium flag.",
++     kOsAll,
++     FEATURE_VALUE_TYPE(blink::features::kFingerprintingLanguageEnUs)},
+ #endif  // CHROME_BROWSER_SECHROMIUM_FLAG_ENTRIES_H_
+diff --git a/components/reduce_accept_language/browser/reduce_accept_language_service.cc b/components/reduce_accept_language/browser/reduce_accept_language_service.cc
+index b5fcd4a..bacd118 100644
+--- a/components/reduce_accept_language/browser/reduce_accept_language_service.cc
++++ b/components/reduce_accept_language/browser/reduce_accept_language_service.cc
+@@ -19,6 +19,7 @@
+ #include "components/language/core/browser/language_prefs.h"
+ #include "components/language/core/browser/pref_names.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/reduce_accept_language_utils.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "net/http/http_util.h"
+@@ -147,9 +148,10 @@ void ReduceAcceptLanguageService::ClearReducedLanguage(
+ void ReduceAcceptLanguageService::UpdateAcceptLanguage() {
+   // In incognito mode return a genericized language list.
+   std::string accept_languages_str = net::HttpUtil::ExpandLanguageList(
+-      is_incognito_
+-          ? language::GetIncognitoLanguageList(pref_accept_language_.GetValue())
+-          : pref_accept_language_.GetValue());
++      content::ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++          is_incognito_ ? language::GetIncognitoLanguageList(
++                              pref_accept_language_.GetValue())
++                        : pref_accept_language_.GetValue()));
+   user_accept_languages_ = base::SplitString(
+       accept_languages_str, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
+ 
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index a5ad0d4..5c3f67f 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3844,9 +3844,15 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
+       *base::CommandLine::ForCurrentProcess();
+   PropagateBrowserCommandLineToRenderer(browser_command_line, command_line);
+ 
+-  // Pass on the browser locale.
++  // Pass on the browser locale. With
++  // blink::features::kFingerprintingLanguageEnUs, renderers use en-US instead
++  // (ICU default locale for Intl and toLocale*String(), Blink's default
++  // language) so web content cannot read the UI language. The browser process
++  // keeps the user's locale.
+   const std::string locale =
+-      GetContentClient()->browser()->GetApplicationLocale();
++      base::FeatureList::IsEnabled(blink::features::kFingerprintingLanguageEnUs)
++          ? std::string("en-US")
++          : GetContentClient()->browser()->GetApplicationLocale();
+   command_line->AppendSwitchASCII(switches::kLang, locale);
+ 
+   // Sechromium: pass a per-session key for Blink's deterministic, per-site
+diff --git a/content/public/browser/reduce_accept_language_utils.cc b/content/public/browser/reduce_accept_language_utils.cc
+index 8f2a39d..9ec8a4d 100644
+--- a/content/public/browser/reduce_accept_language_utils.cc
++++ b/content/public/browser/reduce_accept_language_utils.cc
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <optional>
+ 
++#include "base/feature_list.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/string_util.h"
+ #include "content/browser/renderer_host/frame_tree.h"
+@@ -16,6 +17,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "net/http/http_util.h"
+ #include "services/network/public/cpp/features.h"
++#include "third_party/blink/public/common/features.h"
+ #include "url/origin.h"
+ 
+ namespace content {
+@@ -116,6 +118,16 @@ std::string ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
+   return language_list;
+ }
+ 
++// static
++std::string ReduceAcceptLanguageUtils::GetWebExposedLanguageList(
++    const std::string& language_list) {
++  if (base::FeatureList::IsEnabled(
++          blink::features::kFingerprintingLanguageEnUs)) {
++    return "en-US,en";
++  }
++  return language_list;
++}
++
+ std::optional<std::string>
+ ReduceAcceptLanguageUtils::GetFirstMatchPreferredLanguage(
+     const std::vector<std::string>& preferred_languages,
+diff --git a/content/public/browser/reduce_accept_language_utils.h b/content/public/browser/reduce_accept_language_utils.h
+index 2530989..8187e86 100644
+--- a/content/public/browser/reduce_accept_language_utils.h
++++ b/content/public/browser/reduce_accept_language_utils.h
+@@ -62,6 +62,14 @@ class CONTENT_EXPORT ReduceAcceptLanguageUtils {
+   // based on the setting.
+   static std::string GetLanguagesWithMaxCount(const std::string& language_list);
+ 
++  // Returns the comma separated language list that is exposed to web content
++  // (Accept-Language, navigator.language(s)). If
++  // blink::features::kFingerprintingLanguageEnUs is enabled, this is always
++  // "en-US,en", the list of a default en-US installation, whatever the user's
++  // `language_list` is. Otherwise `language_list` is returned unchanged.
++  static std::string GetWebExposedLanguageList(
++      const std::string& language_list);
++
+   // Returns whether reduce accept language can happen for the given URL.
+   // This is true only if the URL is eligible.
+   //
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 0603ee5..2934eb7 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3338,6 +3338,14 @@
+       name: "FingerprintingTimezoneUtc",
+       status: "stable",
+     },
++    {
++      // Sechromium: web content sees en-US as the user's language
++      // (Accept-Language, navigator.language(s), the ICU default locale of
++      // renderers, renderer UI strings). Read in the browser process only;
++      // the browser UI keeps the user's language.
++      name: "FingerprintingLanguageEnUs",
++      status: "stable",
++    },
+     {
+       name: "Fledge",
+       public: true,
+diff --git a/ui/base/resource/resource_bundle_android.cc b/ui/base/resource/resource_bundle_android.cc
+index 904151a..0cb7200 100644
+--- a/ui/base/resource/resource_bundle_android.cc
++++ b/ui/base/resource/resource_bundle_android.cc
+@@ -405,6 +405,40 @@ const std::vector<ResourceBundle::FdAndRegion>& GetLocalePaks() {
+   return locale_packs;
+ }
+ 
++const std::vector<ResourceBundle::FdAndRegion>& GetEnUsLocalePaks() {
++  static const base::NoDestructor<std::vector<ResourceBundle::FdAndRegion>>
++      en_us_paks([] {
++        constexpr char kEnUs[] = "en-US";
++        constexpr ResourceBundle::Gender kGender =
++            ResourceBundle::Gender::kDefault;
++        std::vector<ResourceBundle::FdAndRegion> paks;
++        // Same lookup as LoadLocaleResourcesForLocaleAndGender(), but the
++        // files are only opened, not loaded. Like the browser's own locale
++        // .pak files, the descriptors are never closed.
++        ResourceBundle::FdAndRegion webview_pak;
++        webview_pak.fd = LoadLocalePakFromApk(
++            kEnUs, kGender, /*in_split=*/!g_locale_paks_in_apk,
++            &webview_pak.region);
++        if (webview_pak.fd < 0) {
++          return paks;
++        }
++        webview_pak.purpose = ResourceBundle::LocalePakPurpose::kWebViewMain;
++        paks.push_back(webview_pak);
++        if (g_load_non_webview_locale_paks) {
++          ResourceBundle::FdAndRegion non_webview_pak;
++          non_webview_pak.fd = LoadLocalePakFromApk(
++              kEnUs, kGender, /*in_split=*/false, &non_webview_pak.region);
++          if (non_webview_pak.fd >= 0) {
++            non_webview_pak.purpose =
++                ResourceBundle::LocalePakPurpose::kNonWebViewMain;
++            paks.push_back(non_webview_pak);
++          }
++        }
++        return paks;
++      }());
++  return *en_us_paks;
++}
++
+ void UnloadAndroidLocaleResources() {
+   GetLocalePaksGlobal().clear();
+ }
+diff --git a/ui/base/resource/resource_bundle_android.h b/ui/base/resource/resource_bundle_android.h
+index 7121acc..9ab1ec4 100644
+--- a/ui/base/resource/resource_bundle_android.h
++++ b/ui/base/resource/resource_bundle_android.h
+@@ -45,6 +45,14 @@ int Get200PercentResourcesPackFd(base::MemoryMappedFile::Region* out_region);
+ COMPONENT_EXPORT(UI_BASE)
+ const std::vector<ResourceBundle::FdAndRegion>& GetLocalePaks();
+ 
++// Returns the file descriptors and regions of the en-US locale .pak files, in
++// the same layout as GetLocalePaks(), for child processes that must not see
++// the user's UI language. The files are opened on first use and stay open for
++// the lifetime of the process. Returns an empty vector if the en-US .pak file
++// cannot be opened.
++COMPONENT_EXPORT(UI_BASE)
++const std::vector<ResourceBundle::FdAndRegion>& GetEnUsLocalePaks();
++
+ // Tell ResourceBundle to locate locale pak files via
+ // GetPathForAndroidLocalePakWithinApk rather than looking for them on disk.
+ COMPONENT_EXPORT(UI_BASE) void SetLocalePaksStoredInApk(bool value);

@@ -127,7 +127,10 @@ normalize() {
   mv "$new" "$old"
 
   # Reuse the filter lists of the first stage (same ruleset in every stage).
-  if [[ -s "$OUT_STORE/.sechromium-filters/unindexed_ruleset.pb" ]]; then
+  # A saved ruleset without license notices (README.chromium) is not reused:
+  # build.sh then regenerates it.
+  if [[ -s "$OUT_STORE/.sechromium-filters/unindexed_ruleset.pb" &&
+        -f "$OUT_STORE/.sechromium-filters/README.chromium" ]]; then
     mkdir -p "$SRC_DIR/$FILTERS_REL"
     cp -p "$OUT_STORE/.sechromium-filters/"* "$SRC_DIR/$FILTERS_REL/"
     echo "SKIP_FILTERLISTS=1" >>"${GITHUB_ENV:-/dev/null}"

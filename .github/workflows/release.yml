@@ -1,7 +1,9 @@
 name: Release
 
 # Builds the APK when a release tag (v*) is pushed, signs it with the
-# release key and attaches it to the GitHub release of the tag.
+# release key and attaches it to the GitHub release of the tag, together with
+# the source archive of the filter lists compiled into it (see
+# THIRD_PARTY_NOTICES.md).
 #
 # The build runs in build.yml (chained stages on standard runners, or a
 # self-hosted runner via SECHROMIUM_RUNNER). The release key is only used in
@@ -85,6 +87,14 @@ jobs:
           mkdir -p dist
           scripts/sign-apk.sh unsigned/Sechromium-"$TAG"-arm64.apk dist/Sechromium-"$TAG"-arm64.apk
           rm -f "$KEYSTORE"
+          # The filter lists in the APK are GPL / CC BY-SA licensed: their
+          # sources are published with every release.
+          sources=unsigned/Sechromium-"$TAG"-filterlists-source.tar.xz
+          if [[ ! -s "$sources" ]]; then
+            echo "::error::$sources missing (the filter list sources must be published with the APK)"
+            exit 1
+          fi
+          cp "$sources" dist/
 
       - name: Verify signature
         env:
@@ -92,7 +102,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           scripts/verify-apk.sh dist/Sechromium-"$TAG"-arm64.apk
-          (cd dist && sha256sum Sechromium-"$TAG"-arm64.apk >SHA256SUMS)
+          (cd dist && sha256sum Sechromium-"$TAG"-arm64.apk Sechromium-"$TAG"-filterlists-source.tar.xz >SHA256SUMS)
 
       - name: Create or update the GitHub release
         env:
@@ -104,5 +114,5 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --verify-tag --title "Sechromium $TAG" \
-              --notes "Android arm64 APK. Verify with SHA256SUMS. Install: allow installing from unknown sources, then open the APK."
+              --notes "Android arm64 APK. Verify with SHA256SUMS. Install: allow installing from unknown sources, then open the APK. Sechromium-$TAG-filterlists-source.tar.xz contains the filter lists compiled into this APK (EasyList, EasyPrivacy, uBlock Origin lists, Peter Lowe's list) as downloaded, with their license notices; see THIRD_PARTY_NOTICES.md."
           fi

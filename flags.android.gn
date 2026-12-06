@@ -19,6 +19,7 @@ use_remoteexec = false  # No Google RBE/reclient on our builder (default false; 
 use_siso = false  # Plain ninja: decides by timestamps, so a build interrupted at a CI job time limit resumes predictably in the next job (scripts/ci-stage.sh).
 android_static_analysis = "off"  # Disables Android lint / errorprone / bytecode checks (official default is already "off"; "build_server" would need a daemon and asserts on bots).
 is_cfi = false  # Upstream default on Android (CFI is only enabled for linux-x64/ChromeOS); enabling it on Android is untested upstream -> possible runtime CFI crashes. Future hardening item.
+generate_about_credits = true  # Real chrome://credits (Settings > About > Legal information > Open source licenses) also in non-official builds (default: is_official_build, otherwise a sample page ships). Required for the Chromium notices and for the filter list notices (patches/sechromium/adblock/05-filter-list-credits.patch).
 
 # --- Package / app identity --------------------------------------------------
 chrome_public_manifest_package = "org.sechromium.browser"  # Manifest package so Sechromium installs alongside other Chromium builds; all authorities/permissions in the manifest derive from it.

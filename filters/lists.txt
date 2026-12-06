@@ -13,16 +13,18 @@
 # followed only within the same host and directory as the including list.
 #
 # Licenses: these lists are NOT BSD licensed. The generated ruleset is a
-# derived work and the APK must carry their notices (see the per-list notes
-# and scripts/build-filterlists.sh, which writes SOURCES.txt next to the
-# ruleset).
+# derived work. scripts/build-filterlists.sh writes the notices and license
+# texts (filters/licenses/) next to the ruleset for chrome://credits and
+# archives the unmodified lists for the release. Only lists from sources with
+# a notice in build-filterlists.sh (classify_list_url) can be added; any
+# other URL fails the build. See THIRD_PARTY_NOTICES.md.
 
 # EasyList: the primary ad blocking list (ad servers, ad paths, ad frames).
-# Maintained by the EasyList authors. License: GPLv3 or CC BY-SA 3.0 (dual).
+# Maintained by the EasyList authors. License: GPLv3+ or CC BY-SA 3.0+ (dual).
 https://easylist.to/easylist/easylist.txt
 
 # EasyPrivacy: tracking scripts, pixels, beacons and analytics endpoints.
-# Maintained by the EasyList authors. License: GPLv3 or CC BY-SA 3.0 (dual).
+# Maintained by the EasyList authors. License: GPLv3+ or CC BY-SA 3.0+ (dual).
 https://easylist.to/easylist/easyprivacy.txt
 
 # uBlock filters: uBlock Origin's own ad list, complements EasyList (many
@@ -55,6 +57,7 @@ https://ublockorigin.github.io/uAssets/filters/unbreak.min.txt
 https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt
 
 # Peter Lowe's Ad and tracking server list: hostname list in Adblock Plus
-# format (||host^). By Peter Lowe, https://pgl.yoyo.org/adservers/ ; free to
-# use, see the site for the exact terms (no formal open source license).
+# format (||host^). By Peter Lowe, https://pgl.yoyo.org/adservers/ . No
+# license text is published for this list; it is credited to its author in
+# chrome://credits.
 https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext

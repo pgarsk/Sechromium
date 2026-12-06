@@ -1,0 +1,80 @@
+Sechromium built-in ad blocker, part 5: credit the bundled filter lists in
+chrome://credits and declare the ruleset files as GN inputs.
+
+The ruleset compiled into the browser is derived from EasyList, EasyPrivacy
+(GPLv3+ or CC BY-SA 3.0+), the uBlock Origin uAssets lists (GPLv3) and Peter
+Lowe's list (no license text published). scripts/build-filterlists.sh writes
+README.chromium, one NOTICE.<family>.txt per list family (authors, list
+URLs, modification notice with date and ruleset version, where the
+unmodified lists are published) and the license texts next to the ruleset in
+chrome/browser/resources/sechromium_adblock/.
+
+- //components/resources:about_credits passes that directory to
+  tools/licenses/licenses.py with --extra-third-party-dirs (merged with the
+  existing downstream hook extra_third_party_notice_dirs, which must be a
+  list), so chrome://credits (Settings > About > Legal information > Open
+  source licenses) shows one entry per list family with its notice and full
+  license texts. Without --gn-target, licenses.py only scans */third_party/*
+  directories and would not find it. README.chromium is declared as an
+  input: it carries the ruleset version, so the credits are regenerated
+  whenever a notice changes, also on the first build after the file appears
+  (the depfile only knows the files read by the previous run). An empty
+  placeholder ruleset (build-filterlists.sh --empty) writes a README.chromium
+  with "Shipped: no", which adds no entry.
+- //chrome/browser:resources (grit) declares unindexed_ruleset.pb and
+  ruleset_version.txt, which browser_resources.grd includes, as inputs. They
+  are generated outside of GN; grit's depfile only covers rebuilds after a
+  first successful run. Declaring them makes a missing ruleset a clear ninja
+  error ("missing and no known rule to make it") and keeps "gn analyze"
+  correct (compute_inputs_for_analyze is off by default).
+
+about_credits is only generated when generate_about_credits is true
+(default: is_official_build); flags.android.gn sets it for all Sechromium
+builds, otherwise a sample credits page ships.
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 9e076a6..f291849 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -4719,6 +4719,14 @@ grit("resources") {
+ 
+   use_brotli = true
+ 
++  # Sechromium: the ad blocker ruleset included by browser_resources.grd is
++  # written by scripts/build-filterlists.sh outside of GN. Declaring it makes
++  # a missing ruleset a clear ninja error and keeps "gn analyze" correct.
++  inputs = [
++    "resources/sechromium_adblock/ruleset_version.txt",
++    "resources/sechromium_adblock/unindexed_ruleset.pb",
++  ]
++
+   defines = chrome_grit_defines
+ 
+   defines += [ "enable_src_internal=$enable_src_internal" ]
+diff --git a/components/resources/BUILD.gn b/components/resources/BUILD.gn
+index fd2fb05..f4c2581 100644
+--- a/components/resources/BUILD.gn
++++ b/components/resources/BUILD.gn
+@@ -177,10 +177,20 @@ if (generate_about_credits) {
+       rebase_path(about_credits_file, root_build_dir),
+     ]
+ 
+-    # Defined by downstream projects.
++    # Sechromium: notices of the filter lists compiled into the ad blocker
++    # ruleset. scripts/build-filterlists.sh writes README.chromium, the
++    # notices and the license texts next to the ruleset. README.chromium
++    # carries the ruleset version, so it changes whenever a notice changes;
++    # the depfile adds the notice and license files it names.
++    _adblock_dir = "chrome/browser/resources/sechromium_adblock"
++    _notice_dirs = [ _adblock_dir ]
++    inputs += [ "//$_adblock_dir/README.chromium" ]
++
++    # Defined by downstream projects (a list of directories).
+     if (defined(extra_third_party_notice_dirs)) {
+-      args += [ "--extra-third-party-dirs=$extra_third_party_notice_dirs" ]
++      _notice_dirs += extra_third_party_notice_dirs
+     }
++    args += [ "--extra-third-party-dirs=$_notice_dirs" ]
+   }
+ } else {
+   copy("about_credits") {

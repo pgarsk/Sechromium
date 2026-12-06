@@ -20,3 +20,11 @@ sechromium/privacy/08-fingerprinting-flags.patch
 sechromium/script-blocker/01-renderer-capabilities.patch
 sechromium/script-blocker/02-browser.patch
 sechromium/script-blocker/03-android-ui.patch
+sechromium/privacy/09-timezone-utc.patch
+sechromium/privacy/10-language-en-us.patch
+sechromium/privacy/11-ua-client-hints.patch
+sechromium/privacy/12-screen-noise.patch
+sechromium/script-blocker/04-worker-gpu-wasm.patch
+sechromium/script-blocker/05-lan-hard-block.patch
+sechromium/script-blocker/06-unchecked-css.patch
+sechromium/adblock/05-filter-list-credits.patch

@@ -1,0 +1,539 @@
+# Sechromium Script Blocker: enforce the "unchecked_css" capability.
+# Style rules whose selectors compare attribute values can send page data
+# (form values, tokens and URLs held in attributes) to a server without any
+# script, e.g. input[value^="a"] { background: url(//host/a) }. Any
+# declaration of such a rule can gate a load indirectly (display decides
+# whether images load, sizes drive container queries), so rules are dropped
+# as a whole rather than declaration by declaration.
+#
+# In documents whose site lacks "unchecked_css":
+# - Author style rules whose selector compares the value of an attribute
+#   ([a=x], [a~=x], [a|=x], [a^=x], [a$=x], [a*=x]) do not match. The test
+#   covers the whole selector, including :is(), :where(), :not(), :has(),
+#   :nth-child(of), :host(), :host-context(), ::slotted(), the selector lists
+#   of nesting parents (&) and @scope preludes. Presence tests ([a]) and an
+#   allowlist of attributes with enumerated or layout-only values (type, dir,
+#   lang, role, rel, target, method, scope, align, valign, loading, decoding,
+#   popover, hidden, inputmode, autocomplete, reversed, size, span, colspan,
+#   rowspan, start and enumerated aria-* states) are not affected.
+# - attr() reads only the allowlisted attributes; for others the fallback
+#   applies, as if the attribute were absent.
+# Selector matching of UA and user style sheets and of style sheets inside
+# UA shadow trees is not affected. Author style sheets in shadow trees,
+# WebVTT style blocks, speculation rule selectors and the page's rules as
+# applied to SVG <use> instance trees (clones of page content) are. attr()
+# is restricted whatever the declaration's origin; the UA style sheets read
+# only allowlisted attributes with it. View-source documents (and the XML
+# tree view) hold no page style sheets and are exempt.
+#
+# Implementation:
+# - RendererContentSettings gets allow_unchecked_css (default true), set from
+#   Capability::kUncheckedCss in script_blocker::UpdateRendererContentSettings.
+# - Style sheets and RuleSets are shared between documents with different
+#   capabilities. RuleData therefore only stores a bit derived from the
+#   selector (its free bit, computed when the RuleSet is built), and
+#   ElementRuleCollector decides per document while matching. Dropped rules
+#   change the match result, so the matched-properties cache stays correct.
+# - The selector walk visits the selector list of each nesting parent once
+#   and is bounded; selectors beyond the bounds count as comparing.
+#
+# Not covered: value-dependent pseudo-classes (:placeholder-shown, :valid,
+# :checked, :autofill), id and class selectors, and font selection by
+# unicode-range (remote fonts need the "font" capability of their host).
+# Settings apply per document commit; a changed capability takes effect on
+# reload.
+diff --git a/chrome/browser/sechromium/script_blocker/capability.h b/chrome/browser/sechromium/script_blocker/capability.h
+index 0eec245..549f924 100644
+--- a/chrome/browser/sechromium/script_blocker/capability.h
++++ b/chrome/browser/sechromium/script_blocker/capability.h
+@@ -27,7 +27,7 @@ enum class Capability : uint8_t {
+   kPing = 8,           // Be the target of beacons, pings and reports.
+   kNoscript = 9,       // Render <noscript> elements when script is blocked.
+   kLazyLoad = 10,      // Keep lazy loading in documents without script.
+-  kUncheckedCss = 11,  // Stored for compatibility; not enforced.
++  kUncheckedCss = 11,  // Attribute-value selectors and attr() in style.
+   kLan = 12,           // Let the site's documents reach the local network.
+   kOther = 13,         // Any other checked request type.
+   kMaxValue = kOther,
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+index eec6498..24810f3 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+@@ -271,6 +271,8 @@ void UpdateRendererContentSettings(
+       HasCapability(capabilities, Capability::kLazyLoad);
+   settings.allow_noscript_element =
+       HasCapability(capabilities, Capability::kNoscript);
++  settings.allow_unchecked_css =
++      HasCapability(capabilities, Capability::kUncheckedCss);
+ 
+   // Subframe documents are listed in the page's UI; the top-level document
+   // is evaluated by the UI itself, as its page does not exist yet.
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+index 391c129..2f2e32c 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+@@ -103,8 +103,8 @@ bool AllowNavigationPreconnect(
+     const GURL& url);
+ 
+ // Applies the per-document capabilities (script, webgl, wasm, lazy_load,
+-// noscript) to the settings sent with a navigation commit, and records the
+-// document for the toolbar UI.
++// noscript, unchecked_css) to the settings sent with a navigation commit, and
++// records the document for the toolbar UI.
+ void UpdateRendererContentSettings(
+     content::NavigationHandle* navigation_handle,
+     blink::mojom::RendererContentSettings& settings);
+diff --git a/third_party/blink/common/navigation/navigation_params.cc b/third_party/blink/common/navigation/navigation_params.cc
+index d6444de..7e97b4e 100644
+--- a/third_party/blink/common/navigation/navigation_params.cc
++++ b/third_party/blink/common/navigation/navigation_params.cc
+@@ -45,7 +45,7 @@ mojom::RendererContentSettingsPtr CreateDefaultRendererContentSettings() {
+       /*allow_script=*/true, /*allow_image=*/true, /*allow_popup=*/false,
+       /*allow_mixed_content=*/false, /*allow_controlled_frame=*/false,
+       /*allow_webgl=*/true, /*allow_wasm=*/true, /*allow_lazy_load=*/true,
+-      /*allow_noscript_element=*/true);
++      /*allow_noscript_element=*/true, /*allow_unchecked_css=*/true);
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom b/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom
+index bb20235..a649ba4 100644
+--- a/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom
++++ b/third_party/blink/public/mojom/navigation/renderer_content_settings.mojom
+@@ -18,4 +18,5 @@ struct RendererContentSettings {
+   bool allow_wasm = true;
+   bool allow_lazy_load = true;
+   bool allow_noscript_element = true;
++  bool allow_unchecked_css = true;
+ };
+diff --git a/third_party/blink/renderer/core/css/build.gni b/third_party/blink/renderer/core/css/build.gni
+index 4673e2f..9fbcd0a 100644
+--- a/third_party/blink/renderer/core/css/build.gni
++++ b/third_party/blink/renderer/core/css/build.gni
+@@ -847,6 +847,8 @@ blink_core_sources_css = [
+   "try_value_flips.cc",
+   "try_value_flips.h",
+   "ua_counter_style_map.cc",
++  "unchecked_css_policy.cc",
++  "unchecked_css_policy.h",
+   "valid_property_filter.h",
+   "vision_deficiency.cc",
+   "vision_deficiency.h",
+diff --git a/third_party/blink/renderer/core/css/element_rule_collector.cc b/third_party/blink/renderer/core/css/element_rule_collector.cc
+index 37c7013..c82c2f1 100644
+--- a/third_party/blink/renderer/core/css/element_rule_collector.cc
++++ b/third_party/blink/renderer/core/css/element_rule_collector.cc
+@@ -60,6 +60,7 @@
+ #include "third_party/blink/renderer/core/css/style_engine.h"
+ #include "third_party/blink/renderer/core/css/style_rule_nested_declarations.h"
+ #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
++#include "third_party/blink/renderer/core/css/unchecked_css_policy.h"
+ #include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
+ #include "third_party/blink/renderer/core/dom/layout_tree_builder_traversal.h"
+ #include "third_party/blink/renderer/core/dom/pseudo_element.h"
+@@ -71,6 +72,7 @@
+ #include "third_party/blink/renderer/core/page/scrolling/fragment_anchor.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+ #include "third_party/blink/renderer/core/style/computed_style.h"
++#include "third_party/blink/renderer/core/svg/svg_use_element.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ 
+ namespace blink {
+@@ -419,6 +421,25 @@ void AggregateRulePerfData(
+   }
+ }
+ 
++// Sechromium Script Blocker: whether |request| holds style sheets of the
++// page (document and author shadow trees, WebVTT style blocks), as opposed
++// to UA style sheets, user style sheets and style sheets inside UA shadow
++// trees. SVG <use> instance trees are UA shadow trees, but their elements
++// are clones of page content and are matched against the rules of the tree
++// scope of their corresponding elements, with the instance tree's root as
++// the scope; they count as page style.
++bool IsAuthorMatchRequest(const MatchRequest& request, bool matching_ua_rules) {
++  if (matching_ua_rules) {
++    return false;
++  }
++  if (const ContainerNode* scope = request.Scope()) {
++    const auto* shadow_root = DynamicTo<ShadowRoot>(scope);
++    return !shadow_root || !shadow_root->IsUserAgent() ||
++           IsA<SVGUseElement>(shadow_root->host());
++  }
++  return request.VTTOriginatingElement() != nullptr;
++}
++
+ }  // namespace
+ 
+ ElementRuleCollector::ElementRuleCollector(
+@@ -440,6 +461,8 @@ ElementRuleCollector::ElementRuleCollector(
+       matching_ua_rules_(false),
+       suppress_visited_(false),
+       inside_link_(inside_link),
++      restrict_unchecked_css_(!unchecked_css::IsAllowedForDocument(
++          context.GetElement().GetDocument())),
+       result_(result) {}
+ 
+ ElementRuleCollector::~ElementRuleCollector() = default;
+@@ -598,6 +621,9 @@ bool ElementRuleCollector::CollectMatchingRulesForListInternal(
+       context.context.element->AttributeOrClassBloomFilter();
+   const bool is_pseudo_element = context.context.pseudo_element ||
+                                  context.context.pseudo_id != kPseudoIdNone;
++  const bool skip_unchecked_attribute_rules =
++      restrict_unchecked_css_ &&
++      IsAuthorMatchRequest(match_request, matching_ua_rules_);
+ 
+   for (const RuleData& rule_data : rules) {
+     if (perf_trace_enabled) {
+@@ -622,6 +648,12 @@ bool ElementRuleCollector::CollectMatchingRulesForListInternal(
+     if (rule_data.IsStartingStyle() && context.reject_starting_styles) {
+       continue;
+     }
++    // Sechromium Script Blocker: without "unchecked_css", author rules that
++    // compare attribute values do not match (see unchecked_css_policy.h).
++    if (skip_unchecked_attribute_rules &&
++        rule_data.SelectorComparesUncheckedAttribute()) {
++      continue;
++    }
+ 
+     context.context.style_scope = scope_seeker.Seek(rule_data.GetPosition());
+ 
+diff --git a/third_party/blink/renderer/core/css/element_rule_collector.h b/third_party/blink/renderer/core/css/element_rule_collector.h
+index 4633508..4a02af6 100644
+--- a/third_party/blink/renderer/core/css/element_rule_collector.h
++++ b/third_party/blink/renderer/core/css/element_rule_collector.h
+@@ -320,6 +320,9 @@ class CORE_EXPORT ElementRuleCollector {
+       false;  // Document rules and watched selectors.
+   bool suppress_visited_;
+   EInsideLink inside_link_;
++  // Sechromium Script Blocker: the document lacks the "unchecked_css"
++  // capability (see unchecked_css_policy.h).
++  const bool restrict_unchecked_css_;
+   // The TreeScope from which the currently matched rules originate.
+   // This is used to associate rules with stylesheets for devtools.
+   const TreeScope* current_rule_tree_scope_ = nullptr;
+diff --git a/third_party/blink/renderer/core/css/resolver/style_cascade.cc b/third_party/blink/renderer/core/css/resolver/style_cascade.cc
+index 86e21dc..a9d6938 100644
+--- a/third_party/blink/renderer/core/css/resolver/style_cascade.cc
++++ b/third_party/blink/renderer/core/css/resolver/style_cascade.cc
+@@ -61,6 +61,7 @@
+ #include "third_party/blink/renderer/core/css/style_engine.h"
+ #include "third_party/blink/renderer/core/css/style_rule_function_declarations.h"
+ #include "third_party/blink/renderer/core/css/try_value_flips.h"
++#include "third_party/blink/renderer/core/css/unchecked_css_policy.h"
+ #include "third_party/blink/renderer/core/css_value_keywords.h"
+ #include "third_party/blink/renderer/core/dom/shadow_root.h"
+ #include "third_party/blink/renderer/core/frame/deprecation/deprecation.h"
+@@ -2469,8 +2470,16 @@ bool StyleCascade::ResolveAttrInto(CSSParserTokenStream& stream,
+ 
+   Element& element = state_.GetUltimateOriginatingElementOrSelf();
+   // TODO(crbug.com/387281256): Support namespaces.
+-  const String& attribute_value = element.getAttributeNS(
++  String attribute_value = element.getAttributeNS(
+       /*namespace_uri=*/g_null_atom, element.LowercaseIfNecessary(local_name));
++  // Sechromium Script Blocker: without "unchecked_css", attr() reads only
++  // attributes that carry no page data; for others the fallback applies (see
++  // unchecked_css_policy.h).
++  if (!attribute_value.IsNull() &&
++      !unchecked_css::IsNonSecretAttribute(local_name) &&
++      !unchecked_css::IsAllowedForDocument(element.GetDocument())) {
++    attribute_value = String();
++  }
+ 
+   // Handle substitution in attribute value
+   // https://drafts.csswg.org/css-values-5/#parse-with-a-syntax
+diff --git a/third_party/blink/renderer/core/css/rule_set.cc b/third_party/blink/renderer/core/css/rule_set.cc
+index 750f48d..c8f4023 100644
+--- a/third_party/blink/renderer/core/css/rule_set.cc
++++ b/third_party/blink/renderer/core/css/rule_set.cc
+@@ -61,6 +61,7 @@
+ #include "third_party/blink/renderer/core/css/style_rule_nested_declarations.h"
+ #include "third_party/blink/renderer/core/css/style_rule_view_transition.h"
+ #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
++#include "third_party/blink/renderer/core/css/unchecked_css_policy.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/html/shadow/shadow_element_names.h"
+ #include "third_party/blink/renderer/core/html/shadow/shadow_element_utils.h"
+@@ -151,6 +152,9 @@ RuleData::RuleData(StyleRule* rule,
+     : rule_(rule),
+       selector_index_(selector_index),
+       position_(position),
++      selector_compares_unchecked_attribute_(
++          unchecked_css::SelectorComparesUncheckedAttribute(Selector(),
++                                                            style_scope)),
+       specificity_(Selector().Specificity()),
+       link_match_type_(
+           DetermineLinkMatchType(add_rule_flags, Selector(), style_scope)),
+diff --git a/third_party/blink/renderer/core/css/rule_set.h b/third_party/blink/renderer/core/css/rule_set.h
+index 707bb75..2ec43ac 100644
+--- a/third_party/blink/renderer/core/css/rule_set.h
++++ b/third_party/blink/renderer/core/css/rule_set.h
+@@ -112,6 +112,11 @@ class CORE_EXPORT RuleData {
+   void ResetEntirelyCoveredByBucketing();
+   bool SelectorIsEasy() const { return is_easy_; }
+   bool IsStartingStyle() const { return is_starting_style_; }
++  // Sechromium Script Blocker: see
++  // unchecked_css::SelectorComparesUncheckedAttribute().
++  bool SelectorComparesUncheckedAttribute() const {
++    return selector_compares_unchecked_attribute_;
++  }
+ 
+   unsigned Specificity() const { return specificity_; }
+   unsigned LinkMatchType() const { return link_match_type_; }
+@@ -151,8 +156,8 @@ class CORE_EXPORT RuleData {
+   Member<StyleRule> rule_;
+   unsigned selector_index_ : kSelectorIndexBits;
+   unsigned position_ : kPositionBits;
+-  unsigned unused_bit_ : 1;
+-  // 31 bits above (1 free bit).
++  unsigned selector_compares_unchecked_attribute_ : 1;
++  // 32 bits above.
+   unsigned specificity_ : 24;
+   unsigned link_match_type_ : 2;
+   unsigned valid_property_filter_ : 3;
+diff --git a/third_party/blink/renderer/core/css/unchecked_css_policy.cc b/third_party/blink/renderer/core/css/unchecked_css_policy.cc
+new file mode 100644
+index 0000000..9f0576b
+--- /dev/null
++++ b/third_party/blink/renderer/core/css/unchecked_css_policy.cc
+@@ -0,0 +1,176 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/css/unchecked_css_policy.h"
++
++#include "third_party/blink/public/mojom/navigation/renderer_content_settings.mojom-blink.h"
++#include "third_party/blink/renderer/core/css/css_selector.h"
++#include "third_party/blink/renderer/core/css/css_selector_list.h"
++#include "third_party/blink/renderer/core/css/style_rule.h"
++#include "third_party/blink/renderer/core/css/style_scope.h"
++#include "third_party/blink/renderer/core/dom/document.h"
++#include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/loader/document_loader.h"
++#include "third_party/blink/renderer/core/loader/frame_loader.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
++#include "third_party/blink/renderer/platform/heap/member.h"
++#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
++
++namespace blink::unchecked_css {
++
++namespace {
++
++// Upper bounds for inspecting one selector. Nesting parents are visited at
++// most once, so the work is linear in the size of the selector and the
++// selector lists of its ancestor rules; the bounds only stop pathological
++// input. Exceeding them counts as comparing (the rule does not match in
++// restricted documents).
++constexpr int kMaxSimpleSelectorVisits = 4096;
++constexpr int kMaxSelectorDepth = 64;
++
++class AttributeComparisonFinder {
++  STACK_ALLOCATED();
++
++ public:
++  // Whether any complex selector of the list starting at |first| compares
++  // an unchecked attribute value.
++  bool InSelectorList(const CSSSelector* first, int depth) {
++    for (const CSSSelector* complex = first; complex;
++         complex = CSSSelectorList::Next(*complex)) {
++      if (InComplexSelector(*complex, depth)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Whether the complex selector starting at |complex| compares an
++  // unchecked attribute value.
++  bool InComplexSelector(const CSSSelector& complex, int depth) {
++    if (depth > kMaxSelectorDepth) {
++      return true;
++    }
++    for (const CSSSelector* simple = &complex; simple;
++         simple = simple->NextSimpleSelector()) {
++      if (--remaining_visits_ < 0) {
++        return true;
++      }
++      if (simple->IsAttributeSelector() &&
++          simple->Match() != CSSSelector::kAttributeSet &&
++          !IsNonSecretAttribute(simple->Attribute().LocalName())) {
++        return true;
++      }
++      if (simple->IsPseudoParent()) {
++        // & (explicit or implied by nesting) stands for the selector list of
++        // the parent rule.
++        const StyleRule* parent = simple->ParentRule();
++        if (!parent || visited_parents_.Contains(parent)) {
++          continue;
++        }
++        visited_parents_.push_back(parent);
++        if (InSelectorList(parent->FirstSelector(), depth + 1)) {
++          return true;
++        }
++      } else if (const CSSSelectorList* list = simple->SelectorList()) {
++        // :is(), :where(), :not(), :has(), :nth-child(of), :host(),
++        // :host-context(), ::slotted() and the like.
++        if (InSelectorList(list->First(), depth + 1)) {
++          return true;
++        }
++      }
++    }
++    return false;
++  }
++
++ private:
++  int remaining_visits_ = kMaxSimpleSelectorVisits;
++  HeapVector<Member<const StyleRule>, 8> visited_parents_;
++};
++
++}  // namespace
++
++bool IsAllowedForDocument(const Document& document) {
++  // View-source and XML tree view documents show the page source as text and
++  // hold no page style sheets; their UA style sheets read attributes such as
++  // value with attr().
++  if (document.IsViewSource()) {
++    return true;
++  }
++  LocalFrame* frame = document.GetFrame();
++  if (!frame) {
++    return true;
++  }
++  // A document that is no longer the frame's current document must not use
++  // the capabilities of its successor.
++  if (frame->GetDocument() != &document) {
++    return false;
++  }
++  DocumentLoader* loader = frame->Loader().GetDocumentLoader();
++  if (!loader) {
++    return true;
++  }
++  return loader->GetContentSettings()->allow_unchecked_css;
++}
++
++bool IsNonSecretAttribute(const AtomicString& local_name) {
++  static constexpr const char* kNonSecretAttributes[] = {
++      // Enumerated values.
++      "type",
++      "dir",
++      "lang",
++      "role",
++      "rel",
++      "target",
++      "method",
++      "scope",
++      "align",
++      "valign",
++      "loading",
++      "decoding",
++      "popover",
++      "hidden",
++      "inputmode",
++      "autocomplete",
++      "reversed",
++      "aria-expanded",
++      "aria-hidden",
++      "aria-current",
++      "aria-selected",
++      "aria-checked",
++      "aria-pressed",
++      "aria-disabled",
++      "aria-invalid",
++      "aria-sort",
++      // Layout counts. The UA style sheet reads size with attr().
++      "size",
++      "span",
++      "colspan",
++      "rowspan",
++      "start",
++  };
++  const StringView name(local_name);
++  for (const char* candidate : kNonSecretAttributes) {
++    if (EqualIgnoringAsciiCase(name, StringView(candidate))) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool SelectorComparesUncheckedAttribute(const CSSSelector& selector,
++                                        const StyleScope* scope) {
++  AttributeComparisonFinder finder;
++  if (finder.InComplexSelector(selector, /*depth=*/0)) {
++    return true;
++  }
++  for (; scope; scope = scope->Parent()) {
++    if (finder.InSelectorList(scope->From(), /*depth=*/1) ||
++        finder.InSelectorList(scope->To(), /*depth=*/1)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace blink::unchecked_css
+diff --git a/third_party/blink/renderer/core/css/unchecked_css_policy.h b/third_party/blink/renderer/core/css/unchecked_css_policy.h
+new file mode 100644
+index 0000000..2c4bd17
+--- /dev/null
++++ b/third_party/blink/renderer/core/css/unchecked_css_policy.h
+@@ -0,0 +1,59 @@
++// Copyright 2026 The Sechromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_UNCHECKED_CSS_POLICY_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_UNCHECKED_CSS_POLICY_H_
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
++
++namespace blink {
++
++class CSSSelector;
++class Document;
++class StyleScope;
++
++// Sechromium Script Blocker: the "unchecked_css" capability.
++//
++// Style rules whose selectors compare attribute values can turn page data
++// (form values, tokens in attributes, link targets) into network requests
++// without any script, e.g. input[value^="a"] { background: url(...) }. Any
++// declaration of such a rule can gate a load indirectly (display decides
++// whether images load, sizes drive container queries, and so on), so in a
++// document whose site lacks the capability:
++// - author style rules whose selector compares the value of an attribute
++//   outside IsNonSecretAttribute() ([a=x], [a~=x], [a|=x], [a^=x], [a$=x],
++//   [a*=x], also inside :is(), :where(), :not(), :has(), :nth-child(of),
++//   ::slotted(), :host(), nesting parents and @scope preludes) do not match;
++// - attr() reads only attributes for which IsNonSecretAttribute() is true;
++//   for other attributes the fallback applies.
++// Presence tests ([a]) are not affected.
++//
++// Style sheets and their RuleSets are shared between documents with
++// different capabilities, so RuleData only stores the selector-derived bit
++// (SelectorComparesUncheckedAttribute()); the per-document decision is made
++// while matching.
++namespace unchecked_css {
++
++// Whether |document|'s site has the "unchecked_css" capability. Documents
++// without a frame do not load style resources and count as allowed, as do
++// view-source documents, which hold no page style sheets.
++CORE_EXPORT bool IsAllowedForDocument(const Document& document);
++
++// Attributes with enumerated or layout-only values that do not carry page
++// data. Their values may be compared by selectors and read by attr() in
++// restricted documents. |local_name| is compared ASCII case-insensitively.
++CORE_EXPORT bool IsNonSecretAttribute(const AtomicString& local_name);
++
++// Whether the complex selector |selector|, or the prelude of |scope| and its
++// parent scopes, compares the value of an attribute for which
++// IsNonSecretAttribute() is false. Selectors too large to inspect count as
++// comparing.
++CORE_EXPORT bool SelectorComparesUncheckedAttribute(const CSSSelector& selector,
++                                                    const StyleScope* scope);
++
++}  // namespace unchecked_css
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CSS_UNCHECKED_CSS_POLICY_H_

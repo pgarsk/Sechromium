@@ -1,0 +1,851 @@
+# Sechromium Script Blocker: WebGL, WebGPU and WebAssembly in all contexts.
+# Extends the "webgl" and "wasm" capabilities of part 1 from documents to
+# OffscreenCanvas, WebGPU, workers, worklets and renderer-created documents.
+#
+# ExecutionContext gets ScriptBlockerAllowsWebGL()/ScriptBlockerAllowsWasm()
+# (default true), and every check asks the current context:
+# - HTMLCanvasElement and OffscreenCanvas (IsWebGL1/2Enabled): WebGL contexts
+#   in documents and workers, including transferControlToOffscreen().
+# - GPU::requestAdapter(): resolves to null without "webgl", as on a device
+#   without WebGPU support.
+# - V8's WebAssembly code generation callback (documents, workers and
+#   worklets), and WebAssembly module scripts (source-phase imports), which
+#   V8 compiles without that callback.
+#
+# Where the answer comes from:
+# - Documents: the RendererContentSettings of the commit. A window whose frame
+#   is detaching, was detached or navigated away answers false.
+# - The initial empty document and the synchronous about:blank commit are
+#   created in the renderer without a browser evaluation. FrameLoader::Init()
+#   copies the capabilities of the creating document (parent, or opener of a
+#   popup) into the initial document's settings once, and the synchronous
+#   about:blank commit keeps them. document.open(), javascript: URLs and XSLT
+#   reuse or clone these settings, and clearing window.opener or navigating
+#   the creator later does not widen them.
+# - Dedicated workers and threaded worklets (AudioWorklet, AnimationWorklet,
+#   off-thread PaintWorklet) copy their creator's values through
+#   GlobalScopeCreationParams; main-thread worklets read their document.
+# - Shared and service workers ask the browser on each check through a new
+#   synchronous WorkerContentSettingsProxy.GetScriptBlockerCapabilities(),
+#   answered by ContentBrowserClient::GetWorkerScriptBlockerCapabilities() and
+#   script_blocker::GetWorkerCapabilities() from the worker's storage key.
+# - ShadowRealms use the context that created the outermost realm.
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 5816b88..e346fd7 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -3790,6 +3790,17 @@ bool ChromeContentBrowserClient::AllowWorkerWriteToClipboard(
+ #endif
+ }
+ 
++void ChromeContentBrowserClient::GetWorkerScriptBlockerCapabilities(
++    content::BrowserContext* browser_context,
++    const blink::StorageKey& storage_key,
++    bool* allow_webgl,
++    bool* allow_wasm) {
++  // Sechromium: WebGL/WebGPU and WebAssembly in shared and service workers
++  // need the "webgl" and "wasm" capabilities of the worker's site.
++  script_blocker::GetWorkerCapabilities(browser_context, storage_key,
++                                        allow_webgl, allow_wasm);
++}
++
+ bool ChromeContentBrowserClient::IsPrivacySandboxReportingDestinationAttested(
+     content::BrowserContext* browser_context,
+     const url::Origin& destination_origin,
+diff --git a/chrome/browser/chrome_content_browser_client.h b/chrome/browser/chrome_content_browser_client.h
+index f363c71..ddb9c8c 100644
+--- a/chrome/browser/chrome_content_browser_client.h
++++ b/chrome/browser/chrome_content_browser_client.h
+@@ -422,6 +422,11 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+   bool AllowWorkerWriteToClipboard(
+       const url::Origin& origin,
+       content::BrowserContext* browser_context) override;
++  void GetWorkerScriptBlockerCapabilities(
++      content::BrowserContext* browser_context,
++      const blink::StorageKey& storage_key,
++      bool* allow_webgl,
++      bool* allow_wasm) override;
+ 
+   bool IsPrivacySandboxReportingDestinationAttested(
+       content::BrowserContext* browser_context,
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+index 8b1e073..55221ca 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+@@ -15,6 +15,7 @@
+ #include "net/http/http_request_headers.h"
+ #include "services/network/public/mojom/web_transport.mojom.h"
+ #include "services/network/public/mojom/websocket.mojom.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/mojom/navigation/renderer_content_settings.mojom.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
+@@ -115,6 +116,37 @@ bool AllowWorker(content::BrowserContext* context,
+                        Capability::kScript);
+ }
+ 
++void GetWorkerCapabilities(content::BrowserContext* context,
++                           const blink::StorageKey& storage_key,
++                           bool* allow_webgl,
++                           bool* allow_wasm) {
++  ScriptBlockerService* service = EnforcingService(context);
++  if (!service) {
++    return;
++  }
++  const url::Origin& origin = storage_key.origin();
++  GURL worker_url =
++      ScriptBlockerService::DocumentUrlForPolicy(origin.GetURL(), origin);
++  if (worker_url.is_valid() && !worker_url.SchemeIsHTTPOrHTTPS() &&
++      !worker_url.SchemeIsFile()) {
++    // Browser-internal workers are not subject to the Script Blocker.
++    return;
++  }
++  // A first-party worker is judged like a top-level document of its own
++  // origin (as in AllowWorker() without a top frame); a partitioned worker in
++  // the context of its top-level site.
++  GURL top_url = storage_key.IsFirstPartyContext()
++                     ? worker_url
++                     : storage_key.top_level_site().GetURL();
++  if (!top_url.is_valid()) {
++    top_url = worker_url;
++  }
++  CapabilitySet capabilities = service->GetCapabilities(worker_url, top_url);
++  *allow_webgl =
++      *allow_webgl && HasCapability(capabilities, Capability::kWebgl);
++  *allow_wasm = *allow_wasm && HasCapability(capabilities, Capability::kWasm);
++}
++
+ std::optional<content::ContentBrowserClient::
+                   LocalNetworkAccessRequestPolicyOverride>
+ LocalNetworkAccessOverride(content::BrowserContext* context,
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+index 161c3ab..bf14c67 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+@@ -15,6 +15,10 @@
+ 
+ class GURL;
+ 
++namespace blink {
++class StorageKey;
++}
++
+ namespace blink::mojom {
+ class RendererContentSettings;
+ }
+@@ -60,6 +64,15 @@ bool AllowWorker(content::BrowserContext* context,
+                  const GURL& worker_url,
+                  const std::optional<url::Origin>& top_frame_origin);
+ 
++// Shared and service workers: restricts |allow_webgl| (WebGL, WebGPU) and
++// |allow_wasm| (WebAssembly) to the "webgl" and "wasm" capabilities of the
++// worker's origin, in the context of its top-level site. Leaves both unchanged
++// if the Script Blocker is off or the worker is browser-internal.
++void GetWorkerCapabilities(content::BrowserContext* context,
++                           const blink::StorageKey& storage_key,
++                           bool* allow_webgl,
++                           bool* allow_wasm);
++
+ // How the local network access of a document from |origin| is handled: sites
+ // with "lan" reach the local network without a prompt, all others need the
+ // local network permission. std::nullopt if the Script Blocker is off.
+diff --git a/content/browser/service_worker/service_worker_content_settings_proxy_impl.cc b/content/browser/service_worker/service_worker_content_settings_proxy_impl.cc
+index 79cb28a..243d74a 100644
+--- a/content/browser/service_worker/service_worker_content_settings_proxy_impl.cc
++++ b/content/browser/service_worker/service_worker_content_settings_proxy_impl.cc
+@@ -117,4 +117,20 @@ void ServiceWorkerContentSettingsProxyImpl::AllowFileSystem(
+       "but somehow a service worker requested access.");
+ }
+ 
++void ServiceWorkerContentSettingsProxyImpl::GetScriptBlockerCapabilities(
++    GetScriptBlockerCapabilitiesCallback callback) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
++  // May be shutting down.
++  if (!context_wrapper_->browser_context()) {
++    std::move(callback).Run(false, false);
++    return;
++  }
++  bool allow_webgl = true;
++  bool allow_wasm = true;
++  GetContentClient()->browser()->GetWorkerScriptBlockerCapabilities(
++      context_wrapper_->browser_context(), storage_key_, &allow_webgl,
++      &allow_wasm);
++  std::move(callback).Run(allow_webgl, allow_wasm);
++}
++
+ }  // namespace content
+diff --git a/content/browser/service_worker/service_worker_content_settings_proxy_impl.h b/content/browser/service_worker/service_worker_content_settings_proxy_impl.h
+index 4b65774..92f24eb 100644
+--- a/content/browser/service_worker/service_worker_content_settings_proxy_impl.h
++++ b/content/browser/service_worker/service_worker_content_settings_proxy_impl.h
+@@ -40,6 +40,8 @@ class ServiceWorkerContentSettingsProxyImpl final
+   void AllowWebLocks(AllowCacheStorageCallback callback) override;
+   void AllowFileSystem(AllowFileSystemCallback callback) override;
+   void AllowWriteToClipboard(AllowWriteToClipboardCallback callback) override;
++  void GetScriptBlockerCapabilities(
++      GetScriptBlockerCapabilitiesCallback callback) override;
+ 
+  private:
+   const url::Origin origin_;
+diff --git a/content/browser/worker_host/shared_worker_content_settings_proxy_impl.cc b/content/browser/worker_host/shared_worker_content_settings_proxy_impl.cc
+index 276cadb..181afa8 100644
+--- a/content/browser/worker_host/shared_worker_content_settings_proxy_impl.cc
++++ b/content/browser/worker_host/shared_worker_content_settings_proxy_impl.cc
+@@ -8,6 +8,9 @@
+ 
+ #include "content/browser/worker_host/shared_worker_host.h"
+ #include "content/browser/worker_host/shared_worker_service_impl.h"
++#include "content/public/browser/content_browser_client.h"
++#include "content/public/browser/render_process_host.h"
++#include "content/public/common/content_client.h"
+ #include "url/gurl.h"
+ 
+ namespace content {
+@@ -66,4 +69,19 @@ void SharedWorkerContentSettingsProxyImpl::AllowFileSystem(
+   }
+ }
+ 
++void SharedWorkerContentSettingsProxyImpl::GetScriptBlockerCapabilities(
++    GetScriptBlockerCapabilitiesCallback callback) {
++  RenderProcessHost* process = owner_->GetProcessHost();
++  if (!process) {
++    std::move(callback).Run(false, false);
++    return;
++  }
++  bool allow_webgl = true;
++  bool allow_wasm = true;
++  GetContentClient()->browser()->GetWorkerScriptBlockerCapabilities(
++      process->GetBrowserContext(), owner_->GetWorkerStorageKey(), &allow_webgl,
++      &allow_wasm);
++  std::move(callback).Run(allow_webgl, allow_wasm);
++}
++
+ }  // namespace content
+diff --git a/content/browser/worker_host/shared_worker_content_settings_proxy_impl.h b/content/browser/worker_host/shared_worker_content_settings_proxy_impl.h
+index f456d48..1d391a1 100644
+--- a/content/browser/worker_host/shared_worker_content_settings_proxy_impl.h
++++ b/content/browser/worker_host/shared_worker_content_settings_proxy_impl.h
+@@ -43,6 +43,8 @@ class SharedWorkerContentSettingsProxyImpl
+   void AllowWebLocks(AllowCacheStorageCallback callback) override;
+   void AllowFileSystem(AllowFileSystemCallback callback) override;
+   void AllowWriteToClipboard(AllowWriteToClipboardCallback callback) override;
++  void GetScriptBlockerCapabilities(
++      GetScriptBlockerCapabilitiesCallback callback) override;
+ 
+  private:
+   const url::Origin origin_;
+diff --git a/content/public/browser/content_browser_client.cc b/content/public/browser/content_browser_client.cc
+index d127c00..5f091c3 100644
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -666,6 +666,12 @@ bool ContentBrowserClient::AllowWorkerWriteToClipboard(
+   return false;
+ }
+ 
++void ContentBrowserClient::GetWorkerScriptBlockerCapabilities(
++    BrowserContext* browser_context,
++    const blink::StorageKey& storage_key,
++    bool* allow_webgl,
++    bool* allow_wasm) {}
++
+ bool ContentBrowserClient::IsPrivacySandboxReportingDestinationAttested(
+     content::BrowserContext* browser_context,
+     const url::Origin& destination_origin,
+diff --git a/content/public/browser/content_browser_client.h b/content/public/browser/content_browser_client.h
+index afb78e0..180542e 100644
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -1076,6 +1076,16 @@ class CONTENT_EXPORT ContentBrowserClient {
+   virtual bool AllowWorkerWriteToClipboard(const url::Origin& origin,
+                                            BrowserContext* browser_context);
+ 
++  // Sechromium Script Blocker: lets the embedder restrict WebGL and WebGPU
++  // (|allow_webgl|) and WebAssembly (|allow_wasm|) in the shared or service
++  // worker with |storage_key|. Both are true on entry; the default
++  // implementation leaves them unchanged.
++  virtual void GetWorkerScriptBlockerCapabilities(
++      BrowserContext* browser_context,
++      const blink::StorageKey& storage_key,
++      bool* allow_webgl,
++      bool* allow_wasm);
++
+   // Allow the embedder to control if access to CacheStorage by a shared worker
+   // is allowed.
+   virtual bool AllowWorkerCacheStorage(
+diff --git a/third_party/blink/public/mojom/worker/worker_content_settings_proxy.mojom b/third_party/blink/public/mojom/worker/worker_content_settings_proxy.mojom
+index 2583ded..4940a1b 100644
+--- a/third_party/blink/public/mojom/worker/worker_content_settings_proxy.mojom
++++ b/third_party/blink/public/mojom/worker/worker_content_settings_proxy.mojom
+@@ -32,4 +32,9 @@ interface WorkerContentSettingsProxy {
+   // are allowed; everything else gets false.
+   [Sync]
+   AllowWriteToClipboard() => (bool result);
++
++  // Sechromium Script Blocker: whether the worker may use WebGL and WebGPU
++  // (the "webgl" capability) and WebAssembly (the "wasm" capability).
++  [Sync]
++  GetScriptBlockerCapabilities() => (bool allow_webgl, bool allow_wasm);
+ };
+diff --git a/third_party/blink/public/platform/web_content_settings_client.h b/third_party/blink/public/platform/web_content_settings_client.h
+index 36410ff..7d30fd5 100644
+--- a/third_party/blink/public/platform/web_content_settings_client.h
++++ b/third_party/blink/public/platform/web_content_settings_client.h
+@@ -69,6 +69,13 @@ class WebContentSettingsClient {
+   // frame.
+   virtual bool ShouldAutoupgradeMixedContent() { return true; }
+ 
++  // Sechromium Script Blocker: restricts WebGL and WebGPU (|allow_webgl|) and
++  // WebAssembly (|allow_wasm|). Only the shared and service worker clients
++  // answer, by asking the browser process synchronously; other clients leave
++  // the values unchanged.
++  virtual void GetScriptBlockerCapabilities(bool* allow_webgl,
++                                            bool* allow_wasm) {}
++
+   virtual ~WebContentSettingsClient() = default;
+ };
+ 
+diff --git a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+index 4d398cf..08c58f8 100644
+--- a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
++++ b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+@@ -596,13 +596,9 @@ bool V8Initializer::WasmCodeGenerationCheckCallback(
+   }
+ 
+   // Sechromium Script Blocker: WebAssembly needs the "wasm" capability of the
+-  // document.
+-  if (auto* window = DynamicTo<LocalDOMWindow>(execution_context)) {
+-    LocalFrame* frame = window->GetFrame();
+-    if (frame && frame->Loader().GetDocumentLoader() &&
+-        !frame->GetContentSettings()->allow_wasm) {
+-      return false;
+-    }
++  // document, or of the document or site that owns the worker or worklet.
++  if (!execution_context->ScriptBlockerAllowsWasm()) {
++    return false;
+   }
+ 
+   // Set a crash key so we know if a crash report could have been caused by
+diff --git a/third_party/blink/renderer/core/execution_context/execution_context.h b/third_party/blink/renderer/core/execution_context/execution_context.h
+index 07c9dd9..5515a80 100644
+--- a/third_party/blink/renderer/core/execution_context/execution_context.h
++++ b/third_party/blink/renderer/core/execution_context/execution_context.h
+@@ -237,6 +237,12 @@ class CORE_EXPORT ExecutionContext : public Supplementable<ExecutionContext>,
+   virtual bool CanExecuteScripts(ReasonForCallingCanExecuteScripts) {
+     return false;
+   }
++
++  // Sechromium Script Blocker: whether WebGL and WebGPU (the "webgl"
++  // capability) and WebAssembly (the "wasm" capability) may be used in this
++  // context.
++  virtual bool ScriptBlockerAllowsWebGL() { return true; }
++  virtual bool ScriptBlockerAllowsWasm() { return true; }
+   virtual mojom::blink::V8CacheOptions GetV8CacheOptions() const;
+ 
+   void DispatchErrorEvent(ErrorEvent*, SanitizeScriptErrors);
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+index 25b48ba..e57b661 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -510,6 +510,43 @@ bool LocalDOMWindow::CanExecuteScripts(
+   return script_enabled;
+ }
+ 
++namespace {
++
++// Sechromium Script Blocker: the capability |field| of the renderer content
++// settings of |window|'s document. Documents committed by the renderer itself
++// (the initial empty document and the synchronous about:blank commit) take
++// the capabilities of the document that created their frame; see
++// FrameLoader::Init().
++bool ScriptBlockerCapability(const LocalDOMWindow& window,
++                             bool mojom::RendererContentSettings::*field) {
++  LocalFrame* frame = window.GetFrame();
++  // Only the window of the committed document of an attached frame may start
++  // GPU contexts or compile WebAssembly. A detaching frame has already dropped
++  // its DocumentLoader while script can still run (for example in load event
++  // handlers of the parent), and a window whose frame navigated to another
++  // document is no longer current.
++  if (!frame || !frame->IsAttached() || frame->DomWindow() != &window) {
++    return false;
++  }
++  DocumentLoader* loader = frame->Loader().GetDocumentLoader();
++  if (!loader) {
++    return false;
++  }
++  return loader->GetContentSettings().get()->*field;
++}
++
++}  // namespace
++
++bool LocalDOMWindow::ScriptBlockerAllowsWebGL() {
++  return ScriptBlockerCapability(*this,
++                                 &mojom::RendererContentSettings::allow_webgl);
++}
++
++bool LocalDOMWindow::ScriptBlockerAllowsWasm() {
++  return ScriptBlockerCapability(*this,
++                                 &mojom::RendererContentSettings::allow_wasm);
++}
++
+ bool LocalDOMWindow::AllowInlineJavascriptUrl(const DOMWrapperWorld* world,
+                                               const KURL& url,
+                                               Element* element) {
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.h b/third_party/blink/renderer/core/frame/local_dom_window.h
+index 789caff..38260c6 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.h
++++ b/third_party/blink/renderer/core/frame/local_dom_window.h
+@@ -189,6 +189,8 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
+   HttpsState GetHttpsState() const final;
+   ResourceFetcher* Fetcher() final;
+   bool CanExecuteScripts(ReasonForCallingCanExecuteScripts) final;
++  bool ScriptBlockerAllowsWebGL() final;
++  bool ScriptBlockerAllowsWasm() final;
+   void ExceptionThrown(ErrorEvent*, SanitizeScriptErrors) final;
+   void AddInspectorIssue(AuditsIssue) final;
+   EventTarget* ErrorEventTarget() final { return this; }
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+index 3b95d50..7086533 100644
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -653,12 +653,8 @@ Settings* HTMLCanvasElement::GetSettings() const {
+ // Sechromium Script Blocker: WebGL needs the "webgl" capability of the
+ // document.
+ static bool IsWebGLAllowedForDocument(const HTMLCanvasElement& canvas) {
+-  auto* window = DynamicTo<LocalDOMWindow>(canvas.GetExecutionContext());
+-  LocalFrame* frame = window ? window->GetFrame() : nullptr;
+-  if (!frame || !frame->Loader().GetDocumentLoader()) {
+-    return true;
+-  }
+-  return frame->GetContentSettings()->allow_webgl;
++  ExecutionContext* context = canvas.GetExecutionContext();
++  return context && context->ScriptBlockerAllowsWebGL();
+ }
+ 
+ bool HTMLCanvasElement::IsWebGL1Enabled() const {
+diff --git a/third_party/blink/renderer/core/loader/frame_loader.cc b/third_party/blink/renderer/core/loader/frame_loader.cc
+index e9c4d9c..badabca 100644
+--- a/third_party/blink/renderer/core/loader/frame_loader.cc
++++ b/third_party/blink/renderer/core/loader/frame_loader.cc
+@@ -273,6 +273,21 @@ void FrameLoader::Init(
+   navigation_params->frame_policy =
+       frame_->Owner() ? frame_->Owner()->GetFramePolicy() : FramePolicy();
+   navigation_params->document_ukm_source_id = document_ukm_source_id;
++  // Sechromium Script Blocker: the initial empty document is committed without
++  // a browser evaluation. It takes the "webgl" and "wasm" capabilities of the
++  // document that created the frame (the parent, or the opener of a popup)
++  // once, so that later opener or creator changes cannot widen them.
++  Frame* creator = frame_->Tree().Parent();
++  if (!creator) {
++    creator = frame_->Opener();
++  }
++  if (auto* creator_window =
++          creator ? DynamicTo<LocalDOMWindow>(creator->DomWindow()) : nullptr) {
++    navigation_params->content_settings->allow_webgl =
++        creator_window->ScriptBlockerAllowsWebGL();
++    navigation_params->content_settings->allow_wasm =
++        creator_window->ScriptBlockerAllowsWasm();
++  }
+   if (base::FeatureList::IsEnabled(
+           blink::features::kUseSandboxTokenForOriginDerivation)) {
+     if ((policy_container->GetPolicies().sandbox_flags &
+@@ -1218,6 +1233,20 @@ void FrameLoader::CommitNavigation(
+   FillStaticResponseIfNeeded(navigation_params.get(), frame_);
+   AssertCanNavigate(navigation_params.get(), frame_);
+ 
++  // Sechromium Script Blocker: the synchronous about:blank commit replaces the
++  // initial empty document without a browser evaluation; it keeps the
++  // capabilities that document took from its creator.
++  if (navigation_params->is_synchronous_commit_for_bug_778318 &&
++      navigation_params->content_settings && document_loader_) {
++    const mojom::RendererContentSettingsPtr& previous =
++        document_loader_->GetContentSettings();
++    navigation_params->content_settings->allow_webgl =
++        navigation_params->content_settings->allow_webgl &&
++        previous->allow_webgl;
++    navigation_params->content_settings->allow_wasm =
++        navigation_params->content_settings->allow_wasm && previous->allow_wasm;
++  }
++
+   // If this is a javascript: URL, XSLT commit or discard we must copy the
+   // ExtraData from the previous DocumentLoader to ensure the new DocumentLoader
+   // behaves the same way as the previous one.
+diff --git a/third_party/blink/renderer/core/loader/modulescript/module_script_loader.cc b/third_party/blink/renderer/core/loader/modulescript/module_script_loader.cc
+index c5ee177..a46c41f 100644
+--- a/third_party/blink/renderer/core/loader/modulescript/module_script_loader.cc
++++ b/third_party/blink/renderer/core/loader/modulescript/module_script_loader.cc
+@@ -369,6 +369,26 @@ void ModuleScriptLoader::NotifyFetchFinishedSuccess(
+       // of creating a WebAssembly module script given bodyBytes,
+       // settingsObject, response's URL, and options/</spec>
+       ScriptStreamer* streamer = params.GetScriptStreamer();
++      // Sechromium Script Blocker: WebAssembly module scripts are compiled
++      // without V8's code generation check, so the "wasm" capability is
++      // checked here. A blocked module fails like a failed fetch.
++      ExecutionContext* execution_context =
++          ExecutionContext::From(modulator_->GetScriptState());
++      if (execution_context && !execution_context->ScriptBlockerAllowsWasm()) {
++        if (streamer) {
++          if (v8::WasmModuleCompilation* compilation =
++                  streamer->GetWasmModuleCompilation()) {
++            compilation->Abort();
++          }
++        }
++        execution_context->AddConsoleMessage(
++            MakeGarbageCollected<ConsoleMessage>(
++                mojom::blink::ConsoleMessageSource::kJavaScript,
++                mojom::blink::ConsoleMessageLevel::kError,
++                "WebAssembly module script blocked by the Script Blocker."));
++        AdvanceState(State::kFinished, params.GetModuleImportPhase());
++        return;
++      }
+       if (streamer) {
+         // The wasm streaming compilation is not finished yet. Call
+         // `WasmModuleCompilation::Finish()` which will finish the compilation
+diff --git a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+index c312b11..7cc80e8 100644
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+@@ -816,6 +816,11 @@ bool OffscreenCanvas::PushFrame(
+   return true;
+ }
+ 
++bool OffscreenCanvas::IsWebGLAllowed() const {
++  ExecutionContext* context = GetExecutionContext();
++  return context && context->ScriptBlockerAllowsWebGL();
++}
++
+ bool OffscreenCanvas::ShouldAccelerate2dContext() const {
+   return Accelerated2DCanvasFeatureEnabled(
+       SharedGpuContext::ContextProviderWrapper().get());
+diff --git a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h
+index 5e89e5e..8799ce9 100644
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.h
+@@ -188,8 +188,8 @@ class CORE_EXPORT OffscreenCanvas final
+     frame_dispatcher_ = nullptr;
+   }
+   UkmParameters GetUkmParameters() override;
+-  bool IsWebGL1Enabled() const override { return true; }
+-  bool IsWebGL2Enabled() const override { return true; }
++  bool IsWebGL1Enabled() const override { return IsWebGLAllowed(); }
++  bool IsWebGL2Enabled() const override { return IsWebGLAllowed(); }
+   bool IsWebGLBlocked() const override { return false; }
+   void NotifyGpuContextLost() override;
+   void SetNeedsCompositingUpdate() override {}
+@@ -289,6 +289,9 @@ class CORE_EXPORT OffscreenCanvas final
+ 
+  private:
+   friend class OffscreenCanvasTest;
++  // Sechromium Script Blocker: the "webgl" capability of the document or
++  // worker this canvas lives in.
++  bool IsWebGLAllowed() const;
+   using ContextFactoryVector =
+       Vector<std::unique_ptr<CanvasRenderingContextFactory>>;
+   static ContextFactoryVector& RenderingContextFactories();
+diff --git a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc
+index 7b77d51..5b6275b 100644
+--- a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc
++++ b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.cc
+@@ -143,4 +143,14 @@ bool ShadowRealmGlobalScope::IsSecureContext() const {
+   return GetRootInitiatorExecutionContext()->IsSecureContext();
+ }
+ 
++bool ShadowRealmGlobalScope::ScriptBlockerAllowsWebGL() {
++  ExecutionContext* initiator = GetRootInitiatorExecutionContext();
++  return initiator && initiator->ScriptBlockerAllowsWebGL();
++}
++
++bool ShadowRealmGlobalScope::ScriptBlockerAllowsWasm() {
++  ExecutionContext* initiator = GetRootInitiatorExecutionContext();
++  return initiator && initiator->ScriptBlockerAllowsWasm();
++}
++
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h
+index 956049a..1719764 100644
+--- a/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h
++++ b/third_party/blink/renderer/core/shadow_realm/shadow_realm_global_scope.h
+@@ -63,6 +63,10 @@ class CORE_EXPORT ShadowRealmGlobalScope final : public EventTarget,
+   ukm::SourceId UkmSourceID() const override;
+   ExecutionContextToken GetExecutionContextToken() const override;
+   bool IsSecureContext() const override;
++  // Sechromium Script Blocker: a ShadowRealm has the capabilities of the
++  // context that created the outermost realm.
++  bool ScriptBlockerAllowsWebGL() override;
++  bool ScriptBlockerAllowsWasm() override;
+ 
+  private:
+   void AddConsoleMessageImpl(ConsoleMessage* message,
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.cc b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+index 64be4c4..0454561 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+@@ -575,6 +575,13 @@ DedicatedWorker::CreateGlobalScopeCreationParams(
+       std::move(coep_reporting_observer), std::move(dip_reporting_observer));
+   params->dedicated_worker_start_time = start_time_;
+ 
++  // Sechromium Script Blocker: the worker has the capabilities of its creator
++  // (a document, or the parent worker of a nested worker).
++  params->script_blocker_allow_webgl =
++      execution_context->ScriptBlockerAllowsWebGL();
++  params->script_blocker_allow_wasm =
++      execution_context->ScriptBlockerAllowsWasm();
++
+   // Store the creator's document policy for inheritance by local-scheme
+   // workers.
+   const DocumentPolicy* creator_document_policy =
+diff --git a/third_party/blink/renderer/core/workers/global_scope_creation_params.h b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+index 334882e..5c24a00 100644
+--- a/third_party/blink/renderer/core/workers/global_scope_creation_params.h
++++ b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+@@ -260,6 +260,13 @@ struct CORE_EXPORT GlobalScopeCreationParams final {
+   // Shared and service worker scripts have no ResourceTiming entry.
+   KURL dedicated_worker_script_initiator_url;
+ 
++  // Sechromium Script Blocker: the "webgl" (WebGL, WebGPU) and "wasm"
++  // capabilities of the document or worker that created a dedicated worker or
++  // a threaded worklet. Shared and service workers keep the defaults and ask
++  // the browser through their WebContentSettingsClient instead.
++  bool script_blocker_allow_webgl = true;
++  bool script_blocker_allow_wasm = true;
++
+   // The parent ExecutionContext's Storage Access API status.
+   const net::StorageAccessApiStatus parent_storage_access_api_status;
+ 
+diff --git a/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.cc b/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.cc
+index 74159ad..d608773 100644
+--- a/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.cc
++++ b/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.cc
+@@ -73,6 +73,21 @@ bool SharedWorkerContentSettingsProxy::AllowStorageAccessSync(
+   return result;
+ }
+ 
++void SharedWorkerContentSettingsProxy::GetScriptBlockerCapabilities(
++    bool* allow_webgl,
++    bool* allow_wasm) {
++  DCHECK_CALLED_ON_VALID_THREAD(worker_thread_checker_);
++  bool webgl = false;
++  bool wasm = false;
++  // Without an answer (the browser side is gone), both stay blocked.
++  if (!GetService()->GetScriptBlockerCapabilities(&webgl, &wasm)) {
++    webgl = false;
++    wasm = false;
++  }
++  *allow_webgl = *allow_webgl && webgl;
++  *allow_wasm = *allow_wasm && wasm;
++}
++
+ mojo::Remote<mojom::blink::WorkerContentSettingsProxy>&
+ SharedWorkerContentSettingsProxy::GetService() {
+   DCHECK_CALLED_ON_VALID_THREAD(worker_thread_checker_);
+diff --git a/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.h b/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.h
+index 9e0ad03..fd18204 100644
+--- a/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.h
++++ b/third_party/blink/renderer/core/workers/shared_worker_content_settings_proxy.h
+@@ -32,6 +32,8 @@ class CORE_EXPORT SharedWorkerContentSettingsProxy
+   void AllowStorageAccess(StorageType storage_type,
+                           base::OnceCallback<void(bool)> callback) override;
+   bool AllowStorageAccessSync(StorageType storage_type) override;
++  void GetScriptBlockerCapabilities(bool* allow_webgl,
++                                    bool* allow_wasm) override;
+ 
+  private:
+   mojo::Remote<mojom::blink::WorkerContentSettingsProxy>& GetService();
+diff --git a/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc b/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc
+index 780b8c3..3b8424a 100644
+--- a/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc
++++ b/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc
+@@ -151,6 +151,13 @@ void ThreadedWorkletMessagingProxy::Initialize(
+           window->GetExecutionContextToken(),
+           window->CrossOriginIsolatedCapability(), window->IsIsolatedContext());
+ 
++  // Sechromium Script Blocker: the worklet has the capabilities of its
++  // document.
++  global_scope_creation_params->script_blocker_allow_webgl =
++      window->ScriptBlockerAllowsWebGL();
++  global_scope_creation_params->script_blocker_allow_wasm =
++      window->ScriptBlockerAllowsWasm();
++
+   // Worklets share the pre-initialized backing thread so that we don't have to
+   // specify the backing thread startup data.
+   InitializeWorkerThread(std::move(global_scope_creation_params),
+diff --git a/third_party/blink/renderer/core/workers/worker_global_scope.cc b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+index c34c1f7..b99d7c5 100644
+--- a/third_party/blink/renderer/core/workers/worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+@@ -960,6 +960,10 @@ WorkerGlobalScope::WorkerGlobalScope(
+   SetOutsideContentSecurityPolicies(
+       std::move(creation_params->outside_content_security_policies));
+   SetWorkerSettings(std::move(creation_params->worker_settings));
++  // Sechromium Script Blocker: capabilities of the creator of a dedicated
++  // worker (shared and service workers keep the defaults).
++  SetScriptBlockerCapabilities(creation_params->script_blocker_allow_webgl,
++                               creation_params->script_blocker_allow_wasm);
+ 
+   // TODO(sammc): Require a valid |creation_params->browser_interface_broker|
+   // once all worker types provide a valid
+diff --git a/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc b/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc
+index 35e2db0..82fce8d 100644
+--- a/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc
+@@ -524,6 +524,32 @@ bool WorkerOrWorkletGlobalScope::CanExecuteScripts(
+   return !IsJSExecutionForbidden();
+ }
+ 
++bool WorkerOrWorkletGlobalScope::ScriptBlockerAllowsWebGL() {
++  if (!script_blocker_allow_webgl_) {
++    return false;
++  }
++  bool allow_webgl = true;
++  bool allow_wasm = true;
++  if (content_settings_client_) {
++    content_settings_client_->GetScriptBlockerCapabilities(&allow_webgl,
++                                                           &allow_wasm);
++  }
++  return allow_webgl;
++}
++
++bool WorkerOrWorkletGlobalScope::ScriptBlockerAllowsWasm() {
++  if (!script_blocker_allow_wasm_) {
++    return false;
++  }
++  bool allow_webgl = true;
++  bool allow_wasm = true;
++  if (content_settings_client_) {
++    content_settings_client_->GetScriptBlockerCapabilities(&allow_webgl,
++                                                           &allow_wasm);
++  }
++  return allow_wasm;
++}
++
+ bool WorkerOrWorkletGlobalScope::HasInsecureContextInAncestors() const {
+   return !is_creator_secure_context_;
+ }
+diff --git a/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.h b/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.h
+index c8f9b13..8b779ec 100644
+--- a/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.h
++++ b/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.h
+@@ -93,6 +93,16 @@ class CORE_EXPORT WorkerOrWorkletGlobalScope
+   void SetWasmEvalErrorMessage(const String& error_message) final;
+   bool CanExecuteScripts(ReasonForCallingCanExecuteScripts) final;
+   bool HasInsecureContextInAncestors() const override;
++  // Sechromium Script Blocker: dedicated workers and worklets have the
++  // capabilities of their creator (SetScriptBlockerCapabilities()); shared and
++  // service workers also ask the browser through their content settings client
++  // on every check.
++  bool ScriptBlockerAllowsWebGL() final;
++  bool ScriptBlockerAllowsWasm() final;
++  void SetScriptBlockerCapabilities(bool allow_webgl, bool allow_wasm) {
++    script_blocker_allow_webgl_ = allow_webgl;
++    script_blocker_allow_wasm_ = allow_wasm;
++  }
+ 
+   // scheduler::WorkerScheduler::Delegate
+   void UpdateBackForwardCacheDisablingFeatures(
+@@ -263,6 +273,10 @@ class CORE_EXPORT WorkerOrWorkletGlobalScope
+   CrossThreadPersistent<WorkerClients> worker_clients_;
+   std::unique_ptr<WebContentSettingsClient> content_settings_client_;
+ 
++  // Sechromium Script Blocker: see SetScriptBlockerCapabilities().
++  bool script_blocker_allow_webgl_ = true;
++  bool script_blocker_allow_wasm_ = true;
++
+   Member<ResourceFetcher> inside_settings_resource_fetcher_;
+ 
+   // Keeps track of all ResourceFetchers (including
+diff --git a/third_party/blink/renderer/core/workers/worklet_global_scope.cc b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+index 951c6db..3b88532 100644
+--- a/third_party/blink/renderer/core/workers/worklet_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+@@ -131,6 +131,17 @@ WorkletGlobalScope::WorkletGlobalScope(
+   // Step 5: "Let inheritedReferrerPolicy be outsideSettings's referrer policy."
+   SetReferrerPolicy(creation_params->referrer_policy);
+ 
++  // Sechromium Script Blocker: main-thread worklets (layout, and paint when it
++  // does not run off the main thread) take the capabilities of their document
++  // directly; threaded worklets get them in |creation_params|.
++  if (frame && frame->DomWindow()) {
++    SetScriptBlockerCapabilities(frame->DomWindow()->ScriptBlockerAllowsWebGL(),
++                                 frame->DomWindow()->ScriptBlockerAllowsWasm());
++  } else {
++    SetScriptBlockerCapabilities(creation_params->script_blocker_allow_webgl,
++                                 creation_params->script_blocker_allow_wasm);
++  }
++
+   SetOutsideContentSecurityPolicies(
+       mojo::Clone(creation_params->outside_content_security_policies));
+ 
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.cc b/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.cc
+index 34f1bbf..029c910 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.cc
++++ b/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.cc
+@@ -82,6 +82,21 @@ bool ServiceWorkerContentSettingsProxy::AllowWriteToClipboard() {
+   return result;
+ }
+ 
++void ServiceWorkerContentSettingsProxy::GetScriptBlockerCapabilities(
++    bool* allow_webgl,
++    bool* allow_wasm) {
++  DCHECK_CALLED_ON_VALID_THREAD(worker_thread_checker_);
++  bool webgl = false;
++  bool wasm = false;
++  // Without an answer (the browser side is gone), both stay blocked.
++  if (!GetService()->GetScriptBlockerCapabilities(&webgl, &wasm)) {
++    webgl = false;
++    wasm = false;
++  }
++  *allow_webgl = *allow_webgl && webgl;
++  *allow_wasm = *allow_wasm && wasm;
++}
++
+ mojo::Remote<mojom::blink::WorkerContentSettingsProxy>&
+ ServiceWorkerContentSettingsProxy::GetService() {
+   DCHECK_CALLED_ON_VALID_THREAD(worker_thread_checker_);
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.h b/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.h
+index 751c1d2..4897cf9 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.h
++++ b/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy.h
+@@ -49,6 +49,11 @@ class MODULES_EXPORT ServiceWorkerContentSettingsProxy final
+   // clipboard. Blocks until the response arrives.
+   bool AllowWriteToClipboard() override;
+ 
++  // Asks the browser process for the Script Blocker capabilities of this
++  // worker. Blocks until the response arrives.
++  void GetScriptBlockerCapabilities(bool* allow_webgl,
++                                    bool* allow_wasm) override;
++
+  private:
+   mojo::Remote<mojom::blink::WorkerContentSettingsProxy>& GetService();
+ 
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy_test.cc b/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy_test.cc
+index b3ea10e..54415bb 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy_test.cc
++++ b/third_party/blink/renderer/modules/service_worker/service_worker_content_settings_proxy_test.cc
+@@ -56,6 +56,10 @@ class MockWorkerContentSettingsProxy
+   void AllowWriteToClipboard(AllowWriteToClipboardCallback callback) override {
+     std::move(callback).Run(allow_write_to_clipboard_);
+   }
++  void GetScriptBlockerCapabilities(
++      GetScriptBlockerCapabilitiesCallback callback) override {
++    std::move(callback).Run(true, true);
++  }
+ 
+  private:
+   mojo::Receiver<mojom::blink::WorkerContentSettingsProxy> receiver_{this};
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu.cc b/third_party/blink/renderer/modules/webgpu/gpu.cc
+index 74daeb1..9d784f7 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu.cc
+@@ -392,6 +392,13 @@ ScriptPromise<IDLNullable<GPUAdapter>> GPU::requestAdapter(
+       MakeGarbageCollected<ScriptPromiseResolver<IDLNullable<GPUAdapter>>>(
+           script_state);
+   auto promise = resolver->Promise();
++  // Sechromium Script Blocker: WebGPU needs the "webgl" capability of the
++  // document or worker. Without it there is no adapter, as on a device without
++  // WebGPU support (requestAdapter() never rejects).
++  if (execution_context && !execution_context->ScriptBlockerAllowsWebGL()) {
++    resolver->Resolve(static_cast<GPUAdapter*>(nullptr));
++    return promise;
++  }
+   RequestAdapterImpl(script_state, options, resolver);
+   return promise;
+ }
