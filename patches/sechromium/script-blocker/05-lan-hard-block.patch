@@ -4,8 +4,8 @@
 # asked for the local network permission. Earlier grants of that permission
 # are ignored for them. Sites with "lan" reach the local network without a
 # prompt, as before. Clients that are themselves in the local network (and
-# file: pages) still reach local addresses, but not loopback ones, unless they
-# have "lan".
+# file: pages) are not restricted: they reach local and loopback addresses
+# without "lan".
 #
 # Content:
 # - ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride gets
