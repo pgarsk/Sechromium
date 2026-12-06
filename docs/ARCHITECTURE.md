@@ -5,10 +5,10 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 | Bereich | Patches | Schalter |
 |---|---|---|
 | Strikte TLS-Richtlinie | `tls/01…03` | `chrome://flags/#sechromium-strict-tls` (Standard: an) |
-| Werbe- und Trackerblocker | `adblock/01…04` | `chrome://flags/#sechromium-adblock` (Standard: an); pro Seite: Website-Einstellungen › Werbung |
+| Werbe- und Trackerblocker | `adblock/01…05` | `chrome://flags/#sechromium-adblock` (Standard: an); pro Seite: Website-Einstellungen › Werbung |
 | Branding, Seiteninfo (TLS + Post-Quanten) | `android/01…02` | – |
-| Anti-Fingerprinting (pro Seite randomisiert) | `privacy/02…08` | `chrome://flags/#fingerprinting-*`, `#reduced-system-info`, `#spoof-webgl-info` |
-| Script-Blocker: Vertrauensstufen und Fähigkeiten pro Site | `script-blocker/01…03` | Toolbar-Button; Einstellungen › Script-Blocker |
+| Anti-Fingerprinting (pro Seite randomisiert bzw. vereinheitlicht) | `privacy/02…12` | `chrome://flags/#fingerprinting-*`, `#reduced-system-info`, `#spoof-webgl-info`, `#netinfo-constant-type` |
+| Script-Blocker: Vertrauensstufen und Fähigkeiten pro Site | `script-blocker/01…06` | Toolbar-Button; Einstellungen › Script-Blocker |
 
 ## Strikte TLS-Richtlinie
 
@@ -55,8 +55,15 @@ Nativ über Chromiums `subresource_filter`, nicht über uBlock Origin: Android-C
   - Navigationen und Popups werden nicht blockiert.
   - Anfragen von Service Workern und Shared Workern sowie Anfragen des Browser-Prozesses werden nicht gefiltert.
   - Nach Installation oder Update laden Seiten einige Sekunden ungefiltert, bis die Indizierung fertig ist.
-  - Builds sind nicht reproduzierbar, weil sich die Listen täglich ändern. `SOURCES.txt` hält Version und Quellen fest.
-- **Lizenzen:** EasyList/EasyPrivacy (GPLv3 / CC BY-SA 3.0), uBlock-Listen (GPLv3), Peter Lowe (eigene Bedingungen). Derzeit nennt nur `SOURCES.txt` sie; die Datei wird nicht in die APK übernommen. Ein Eintrag in den Third-Party-Notices der APK fehlt noch.
+  - Builds sind nicht reproduzierbar, weil sich die Listen täglich ändern. `SOURCES.txt` hält Version und Quellen fest; die unveränderten Listen liegen im Quellarchiv des Releases (siehe Lizenzen).
+- **Lizenzen:** EasyList/EasyPrivacy (GPLv3+ oder CC BY-SA 3.0+, nach Wahl), uBlock-Listen aus uAssets (GPL-3.0; veröffentlicht ist nur der Text ohne „oder später“), Peter Lowe (keine Lizenz veröffentlicht, nur Namensnennung; eine schriftliche Erlaubnis liegt nicht vor). Übersicht: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+  - `build-filterlists.sh` legt neben das Ruleset eine `README.chromium`, je Listenfamilie eine `NOTICE.<familie>.txt` (Urheber, Listen-URLs, Bearbeitungshinweis mit Datum und Ruleset-Version, Fundort der unveränderten Listen) und die Lizenztexte aus `filters/licenses/`.
+  - `adblock/05` übergibt dieses Verzeichnis an `tools/licenses/licenses.py`. `chrome://credits` (Einstellungen › Über › Rechtliche Hinweise › Open-Source-Lizenzen) zeigt einen Eintrag pro Listenfamilie mit vollständigem Lizenztext. `flags.android.gn` setzt dafür `generate_about_credits = true`; sonst liefern nicht-offizielle Builds nur eine Beispielseite, auch ohne Chromiums eigene Hinweise.
+  - Jedes Release enthält neben der APK `Sechromium-<version>-filterlists-source.tar.xz`: die Listen genau wie für diesen Build geladen, Skript, Präprozessor, konvertierte Liste, Hinweise und Lizenztexte. `release.yml` bricht ab, wenn das Archiv fehlt; `SHA256SUMS` enthält beide Dateien.
+  - Eine Liste aus einer Quelle ohne hinterlegten Hinweis (`classify_list_url`) bricht den Build vor dem Download ab.
+  - `--empty` erzeugt eine `README.chromium` mit `Shipped: no`: kein Credits-Eintrag, kein Quellarchiv.
+- **GN-Inputs:** `//chrome/browser:resources` deklariert `unindexed_ruleset.pb` und `ruleset_version.txt` als `inputs`. Ein fehlendes Ruleset ergibt einen klaren ninja-Fehler, und `gn analyze` bleibt korrekt. `//components/resources:about_credits` deklariert `README.chromium`; da sie die Ruleset-Version enthält, werden die Credits bei jeder Änderung neu erzeugt. `licenses.py` durchsucht bei jedem `gn gen` den ganzen Quellbaum (einige Sekunden, in mehrstufigen CI-Builds einmal pro Stufe).
+- **Umstieg:** Ein gespeichertes Ruleset ohne `README.chromium` (ältere Skriptversion) wird bei `SKIP_FILTERLISTS=1` bzw. in CI-Stufen nicht übernommen, sondern einmalig neu erzeugt. Diese Stufe kann dann andere Listenstände haben als frühere.
 
 ## Android: Branding und Seiteninfo
 
@@ -99,12 +106,18 @@ Eigenständige Implementierung, kompatibel mit dem JSON-Einstellungsformat von N
 | Fähigkeit | Ort |
 |---|---|
 | `script` (Dokument) | `RendererContentSettings::allow_script` beim Commit |
-| `webgl`, `wasm`, `lazy_load`, `noscript` | neue Felder in `RendererContentSettings`, geprüft in Blink (Canvas-Kontext, V8-Wasm-Callback, Lazy-Load-Helfer, `<noscript>`) |
+| `lazy_load`, `noscript` | neue Felder in `RendererContentSettings`, geprüft in Blink (Lazy-Load-Helfer, `<noscript>`) |
+| `webgl` | Blink in allen Kontexten: WebGL in `<canvas>` und `OffscreenCanvas` (auch nach `transferControlToOffscreen()` und in Workern) liefert `null`; WebGPU: `navigator.gpu.requestAdapter()` liefert `null` wie ohne WebGPU-Unterstützung |
+| `wasm` | Blink in allen Kontexten: V8-Callback zur Codeerzeugung (`CompileError`) und WebAssembly-Modulskripte (Source-Phase-Imports) |
+| `unchecked_css` | `RendererContentSettings::allow_unchecked_css`, geprüft beim Selektor-Abgleich (`ElementRuleCollector`) |
 | `script` (Skripte, Worker), `object`, `media`, `frame`, `font`, `fetch`, `ping`, `other` | URL-Loader-Factory-Proxy vor dem Netz, auch für Weiterleitungen. Blockiert mit `ERR_BLOCKED_BY_CLIENT` |
 | `fetch` für WebSocket und WebTransport | `ChromeContentBrowserClient::CreateWebSocket` bzw. `WillCreateWebTransport` |
 | Service und Shared Worker | `AllowServiceWorker`, `AllowSharedWorker` |
-| `lan` | `ShouldOverrideLocalNetworkAccessRequestPolicy` |
+| `lan` | Local Network Access mit `kForceBlock` (harte Sperre im Network Service) und URL-Loader-Factory-Proxy |
 
+- **`webgl`, `wasm` je Kontext:** Dokumente nutzen die Einstellungen des Commits; ein Fenster, dessen Frame entfernt wird oder weiternavigiert wurde, darf keine GPU-Kontexte mehr anlegen und kein WebAssembly übersetzen. Leere Anfangsdokumente und synchrones `about:blank` übernehmen beim Anlegen einmalig die Werte des Erzeugers (Elternframe bzw. Opener); `document.open()`, `opener = null` oder späteres Wegnavigieren des Erzeugers erweitern sie nicht. Dedizierte Worker (auch `blob:`/`data:`, verschachtelt) und Worklets erben vom Erzeuger. Shared und Service Worker fragen bei jeder Prüfung synchron den Browser (`WorkerContentSettingsProxy.GetScriptBlockerCapabilities`, nach Herkunft und Top-Level-Site des Workers); Regeländerungen wirken dort sofort. ShadowRealms nutzen den erzeugenden Kontext.
+- **`unchecked_css`:** Ohne die Fähigkeit greifen Autoren-Stilregeln, deren Selektor einen Attributwert vergleicht (`[a=x]`, `[a~=x]`, `[a|=x]`, `[a^=x]`, `[a$=x]`, `[a*=x]`), als Ganzes nicht. Geprüft wird der ganze Selektor einschließlich `:is()`, `:where()`, `:not()`, `:has()`, `:nth-child(… of …)`, `:host()`, `:host-context()`, `::slotted()`, Elternregeln bei CSS-Verschachtelung und `@scope`-Grenzen. Die ganze Regel entfällt, weil auch `display` oder Größen indirekt steuern, ob etwas geladen wird. `attr()` liest nur erlaubte Attribute. Ausgenommen sind reine Existenzprüfungen (`[a]`) und Attribute mit aufgezählten oder reinen Layout-Werten (`type`, `dir`, `lang`, `role`, `rel`, `target`, ARIA-Zustände u. a.) sowie UA-Stylesheets und Quelltextansichten. Eingeschlossen sind Autoren-Stylesheets im Shadow DOM, WebVTT-Stile, Selektoren in Speculation Rules und SVG-`<use>`-Instanzen. Blink speichert an der (zwischen Dokumenten geteilten) Regel nur, ob ihr Selektor Attributwerte vergleicht; entschieden wird je Dokument.
+- **`lan`:** Ohne die Fähigkeit erreichen Dokumente und Worker einer Site das lokale Netz (private Adressen, Loopback/`localhost`, `*.local`) gar nicht, ohne Rückfrage. Der Network Service prüft die tatsächliche Adresse nach der Namensauflösung, also auch öffentliche Namen mit privater Adresse. Das gilt für Dokumente, leere Anfangsdokumente, iframes, von Seiten gestartete Navigationen (Links, Popups, Formulare; der Auslöser wird wie eine Top-Level-Seite beurteilt), Dedicated, Shared und Service Worker samt Skript-Abrufen, WebSocket und WebTransport. Kontextregeln gelten. Die Berechtigung „Lokales Netzwerk“ (Chromium und Android) wird nicht abgefragt, frühere Freigaben gelten nicht. Ziele, die schon am Namen oder IP-Literal als lokal erkennbar sind, blockiert der URL-Loader-Proxy vor dem Verbindungsaufbau (sichtbar in der Toolbar), ebenso Weiterleitungen, Prefetch, Prerender, Downloads, `preconnect`/`dns-prefetch` sowie Navigations-, Early-Hints- und Loading-Predictor-Preconnects. Ladevorgänge ohne Client-Sicherheitszustand (Prefetch, Prerender, Downloads, iframe-Navigationen aus dem Verlauf) bekommen zusätzlich `kURLLoadOptionBlockLocalRequest`. Seiten, die selbst aus dem lokalen Netz stammen (Router, NAS, `file:`), erreichen lokale Adressen weiterhin, ohne `lan` aber nicht Loopback. Sites mit `lan` erreichen das lokale Netz ohne Rückfrage.
 - Fehlerseiten, Warnseiten und interne Seiten (`chrome://` u. a.) sind ausgenommen. Die Strict-TLS-Warnseite funktioniert deshalb auch für blockierte Sites.
 - Die frühere Standardsperre von `JAVASCRIPT` in den Website-Einstellungen (`privacy/01`) entfällt. Der Script-Blocker ersetzt sie.
 
@@ -118,21 +131,47 @@ Eigenständige Implementierung, kompatibel mit dem JSON-Einstellungsformat von N
 ### Bekannte Grenzen
 
 - Kein XSS-Filter. `xssUserChoices` wird nur gespeichert.
-- `unchecked_css` wird gespeichert, aber nicht durchgesetzt.
-- Nicht erfasst: WebGL in `OffscreenCanvas`, WebGPU und WebAssembly in Workern.
-- Ohne `lan` gilt Chromiums Berechtigung für lokale Netzwerke. Wo Chromium nur warnen würde, wird blockiert. Eine harte Sperre ohne Rückfrage gibt es nicht.
 - Abgefangene WebSockets verlieren die DevTools-Zusatzheader.
-- Leere Anfangsdokumente (`about:blank` vor dem ersten Commit) laufen mit Standard-Einstellungen.
+- Leere Anfangsdokumente (`about:blank` vor dem ersten Commit) übernehmen nur `webgl` und `wasm` vom Erzeuger, `lan` prüft der Browser auch für sie. Für die übrigen Renderer-Einstellungen (`unchecked_css`, `lazy_load`, `noscript`) gelten Standardwerte. Liegt der Erzeuger in einem anderen Prozess, gelten bis zur ersten Navigation auch für `webgl` und `wasm` die Standardwerte; Skripte des Erzeugers erreichen das Dokument dann nicht.
+- `webgl`/`wasm`:
+  - Ein bereits übersetztes `WebAssembly.Module`, das ein erlaubter Kontext per `postMessage` an einen gesperrten Kontext im selben Agent-Cluster schickt, lässt sich dort instanziieren (V8 prüft dabei die Codeerzeugung nicht).
+  - Partitionierte Shared und Service Worker in Drittanbieter-Kontexten werden nach der Top-Level-Site (Schema + eTLD+1) beurteilt, nicht nach der vollen Top-Level-URL. Kontextregeln für einen bestimmten Host greifen dort unter Umständen nicht.
+  - Shared-Storage-Worklets laufen mit Standardwerten.
+  - `getContext('webgpu')` liefert weiterhin ein Objekt (ohne Adapter nicht konfigurierbar); `getPreferredCanvasFormat()` und `wgslLanguageFeatures` bleiben sichtbar.
+- `unchecked_css`:
+  - Kompatibilität: Ohne die Fähigkeit fallen auch harmlose Regeln weg, z. B. `a[href^="mailto:"]`, `input:not([value=""])`, `[data-state=open]`, `[class^="icon-"]`. Meist nur optisch, kann aber Layout und Bedienelemente betreffen. Abhilfe: `unchecked_css` für die Site erlauben.
+  - Nicht eingeschränkt: wertabhängige Pseudoklassen (`:placeholder-shown`, `:valid`, `:checked`, `:autofill`), ID- und Klassen-Selektoren, Schriftauswahl über `unicode-range` (entfernte Schriften brauchen ohnehin `font`).
+  - Selektoren jenseits der Prüfgrenzen (sehr groß oder tief verschachtelt) gelten als vergleichend und greifen nicht.
+  - DevTools kennzeichnen weggefallene Regeln nicht; sie erscheinen nur nicht als passend.
+- `lan`:
+  - WebRTC: ICE-Kandidaten zu lokalen Adressen werden nicht gesperrt (Local Network Access für WebRTC ist upstream abgeschaltet).
+  - Öffentliche Namen mit lokaler Adresse werden erst nach dem Verbindungsaufbau (bei https eventuell nach dem TLS-Handshake) gesperrt; ein Timing-Seitenkanal bleibt. Preconnects zu solchen Namen werden nicht unterdrückt.
+  - Anfragen von Service und Shared Workern zu lokalen IP-Literalen sperrt erst der Network Service nach dem Verbindungsaufbau.
+  - Sperren auf Netzwerkebene (`ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`) erscheinen nicht in der Toolbar.
+  - Intranet-Seiten mit öffentlichem DNS-Namen (Split-DNS) ohne `lan`: Normale Zugriffe funktionieren, Downloads, Prefetches und Prerenders ins lokale Netz werden blockiert.
+  - Vom Nutzer gestartete Top-Level-Navigationen (eingegebene Adressen, Lesezeichen, Neuladen, Verlauf, wiederhergestellte Tabs, „In neuem Tab öffnen“) werden nicht geprüft.
+  - Ein Website-Einstellungs-Eintrag „Lokales Netzwerk: Zulassen“ wirkt für Sites ohne `lan` nicht.
+- Geänderte Regeln für `unchecked_css`, `lan` und die übrigen Dokument-Einstellungen wirken erst nach dem Neuladen; laufende Service und Shared Worker behalten ihre `lan`-Richtlinie bis zum Neustart.
 
 ## Anti-Fingerprinting
 
-Ziel: Cover Your Tracks (EFF) meldet „randomized fingerprint“. Die Werte sind pro Seite (Top-Level-Site) und Sitzung stabil, unterscheiden sich aber zwischen Seiten und nach jedem Neustart. Ein Tracker kann sie deshalb nicht über Seiten hinweg verknüpfen.
+Ziel: Cover Your Tracks (EFF) meldet „randomized fingerprint“. Die Werte sind pro Seite (Top-Level-Site) und Sitzung stabil, unterscheiden sich aber zwischen Seiten und nach jedem Neustart. Ein Tracker kann sie deshalb nicht über Seiten hinweg verknüpfen. Werte, die sich nicht sinnvoll pro Seite variieren lassen (Zeitzone, Sprache, Client Hints, deviceMemory), werden auf feste Werte vereinheitlicht.
 
 - **Seed:** Der Browser übergibt den Renderern `--fingerprinting-session-key`, den SHA-256 einer zufälligen ID pro Profil und Sitzung. Inkognito bekommt einen eigenen Schlüssel. Blink leitet daraus `SHA-256(Schlüssel, API, Top-Level-Site)` ab.
 - **Canvas:** `getImageData`, `toDataURL`, `toBlob` und `convertToBlob` bekommen deterministisches Rauschen, das sich durch erneutes Auslesen nicht herausmitteln lässt. Es ersetzt das Bromite-Rauschen ohne Seed. Dazu kommen ClientRects- und measureText-Rauschen.
 - **WebGL:** Rauschen auf `readPixels` (RGBA/UNSIGNED_BYTE). Vendor und Renderer werden leer gemeldet.
 - **Audio:** OfflineAudioContext und AnalyserNode (Float-Werte) werden mit einem unhörbaren Faktor pro Seite skaliert.
 - **hardwareConcurrency:** Wert pro Seite zwischen 2 und der echten Kernzahl. Außerdem Reduced System Info.
+- **Bildschirm:** Die lange Seite wird pro Seite und Sitzung um 0 bis 40 CSS-Pixel größer gemeldet (gleicher Seed, in allen Frames einer Seite gleich). Alle Stellen nutzen dieselbe Berechnung: `screen.*`, `getScreenDetails()`, `outerWidth`/`outerHeight` und die Media Queries `device-width`, `device-height`, `device-aspect-ratio`; beim Drehen bleibt alles stimmig. `colorDepth`/`pixelDepth` melden immer 24, die Media Query `color` 8 Bit. Die kurze Seite, Layout, `innerWidth`/`innerHeight`, `visualViewport` und `devicePixelRatio` bleiben echt. Schalter: `#fingerprinting-screen-noise` (Standard: an).
+- **Zeitzone:** Webseiten sehen UTC (`getTimezoneOffset() == 0`, `Intl`, `Temporal`, `Date#toString()`, `document.lastModified`) in Frames, Workern und Worklets. Jeder Renderer setzt die ICU-Zeitzone vor dem Start von V8 und ignoriert Zeitzonenwechsel des Geräts. Die Android-Oberfläche zeigt weiter Ortszeit. Schalter: `#fingerprinting-timezone-utc` (Standard: an, Neustart nötig).
+- **Sprache:** Webseiten sehen die Sprache einer en-US-Standardinstallation: `Accept-Language: en-US,en;q=0.9` bei allen Anfragen (auch Worker, WebSockets, Prefetch, Inkognito), `navigator.language(s)` = `en-US`, `["en-US", "en"]`. Renderer starten mit Locale en-US (`Intl`, `toLocaleString()`, `:lang()`) und englischen Ressourcen (Formular-Fehlermeldungen, Medien-Steuerelemente, Fehlerseiten); Standard-Zeichenkodierung windows-1252. Die Android-Oberfläche und die Spracheinstellungen (Übersetzen, Rechtschreibprüfung) bleiben unverändert. Schalter: `#fingerprinting-language-en-us` (Standard: an, Neustart nötig).
+- **Client Hints und Systemangaben:** Die High-Entropy-Hints (`navigator.userAgentData`, `Sec-CH-UA-*`) werden wieder gesendet statt leer, aber ohne Geräteangaben: `model` leer, `platformVersion` fest `10.0.0` (passend zu „Android 10; K“), echte Release-Version, `architecture`/`bitness` leer wie bei Chrome auf Android. `navigator.deviceMemory` und `Device-Memory`-Header melden immer 8, `performance.memory.jsHeapSizeLimit` passend dazu das Limit eines 8-GiB-Geräts. `navigator.cpuPerformance` folgt dem pro Seite gemeldeten hardwareConcurrency statt dem CPU-Modell. Schalter für diese Werte: `#reduced-system-info` (aus: echte Werte). `navigator.connection.type` meldet `unknown` (`#netinfo-constant-type`). WebGPU-`GPUAdapterInfo.vendor`/`.architecture` sind leer (`#spoof-webgl-info`).
 - **Global Privacy Control:** Ist an (`Sec-GPC: 1`). DNT wird nicht gesendet. Drittanbieter-Cookies sind blockiert (ungoogled-Standard).
-- **Cover Your Tracks:** Der Test braucht freigegebenes JavaScript auf `coveryourtracks.eff.org` und `firstpartysimulator.net`. In etwa jeder 7. Sitzung liefert hardwareConcurrency auf 8-Kern-Geräten zufällig auf beiden Seiten denselben Wert. Dann reicht es nicht für „randomized“. Ein Neustart des Browsers würfelt neu.
-- **Nicht abgedeckt:** Bildschirm, Zeitzone, Schriften, Sprache, Plattform, Touch, User-Agent/Accept-Header, deviceMemory und Supercookies. Diese Werte sind auf Android ohnehin wenig unterscheidend, bleiben aber konstant.
+- **Cover Your Tracks:** Der Test braucht freigegebenes JavaScript auf `coveryourtracks.eff.org` und `firstpartysimulator.net`. In etwa jeder 7. Sitzung liefert hardwareConcurrency auf 8-Kern-Geräten zufällig auf beiden Seiten denselben Wert. Ob der Test dann noch „randomized“ meldet, hängt davon ab, welche weiteren pro Seite variierenden Werte (z. B. Bildschirmgröße) er vergleicht. Ein Neustart des Browsers würfelt neu.
+- **Nicht abgedeckt:** Schriften, Plattform, Touch (`maxTouchPoints`), User-Agent-String, `devicePixelRatio`, Media Queries `resolution`/`dynamic-range`/`color-gamut`, WebGPU-Limits und -Features (grobe GPU-Klasse), `effectiveType`/`rtt`/`downlink` (von Chromium gerundet und verrauscht), Tastatursprache und Supercookies. Diese Werte bleiben konstant.
+- **Grenzen (Bildschirm, Zeitzone, Sprache, Client Hints):**
+  - Zeitzone: Webseiten zeigen Uhrzeiten in UTC (in Deutschland 1 bis 2 Stunden versetzt: Kalender, Zeitstempel, Grenze von „heute“). UTC ist bei Chrome auf Android selten und kennzeichnet den Browser als modifiziert; die Abweichung zur IP-Geolokalisierung bleibt sichtbar. Die native Datums-/Zeitauswahl schlägt bei leeren Feldern Ortszeit vor.
+  - Sprache: Seiten mit automatischer Sprachwahl erscheinen auf Englisch, eine dort gespeicherte Wahl ist wieder ein Merkmal. Datums- und Zahlenfelder nutzen US-Format. Alte Seiten ohne Zeichensatzangabe können als windows-1252 falsch dekodiert werden. Für Seiten ohne `lang` meldet die Bedienungshilfe en-US (TalkBack liest dann eventuell mit englischer Stimme). `speechSynthesis.getVoices()` zeigt weiter die Gerätestimmen. „Übersetzen“ bietet Übersetzungen englischer Seiten an.
+  - Bildschirm: Im Querformat ohne seitliche Leisten und im Vollbild entspricht `innerWidth` bzw. `innerHeight` der echten langen Seite; die Abweichung zu `screen.*` ist dort sichtbar. Der gemeldete Wert ist nie kleiner als der echte, über viele Sitzungen lässt sich die echte Größe annähern. `getDisplayMedia` liefert die echte Auflösung.
+  - Client Hints: Die Brand-Liste nennt „Chromium“, nicht „Google Chrome“; leeres `model` und `10.0.0` sind seltener als echte Werte. Geräte mit wenig RAM bekommen keine abgespeckten Seitenversionen mehr; das echte Heap-Limit lässt sich durch gezieltes Belegen von Speicher grob ermitteln. Bei „Desktop-Website anfordern“ bekommen Service und Shared Worker weiter die mobilen Hints (wie bei Chrome).
+  - `chrome://`-Seiten in Renderern zeigen ebenfalls UTC und en-US-Formate.
