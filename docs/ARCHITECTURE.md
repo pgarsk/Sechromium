@@ -7,6 +7,7 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 | Strikte TLS-Richtlinie | `tls/01…03` | `chrome://flags/#sechromium-strict-tls` (Standard: an) |
 | Werbe- und Trackerblocker | `adblock/01…05` | `chrome://flags/#sechromium-adblock` (Standard: an); pro Seite: Website-Einstellungen › Werbung |
 | Branding, Seiteninfo (TLS + Post-Quanten) | `android/01…02` | – |
+| Passwort-Manager-Apps (Android-Autofill-Dienst, Passkeys) | `android/03` | Einstellungen › Autofill and passwords › Autofill services |
 | Anti-Fingerprinting (pro Seite randomisiert bzw. vereinheitlicht) | `privacy/02…12` | `chrome://flags/#fingerprinting-*`, `#reduced-system-info`, `#spoof-webgl-info`, `#netinfo-constant-type` |
 | Script-Blocker: Vertrauensstufen und Fähigkeiten pro Site | `script-blocker/01…06` | Toolbar-Button; Einstellungen › Script-Blocker |
 
@@ -38,6 +39,7 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 - **Nicht abgedeckt:** WebTransport (eigener QUIC-Client; ob er der QUIC-Sperre folgt, ist nicht geprüft).
 - **ChaCha20 vs. AES-GCM:** Mit Hardware-AES (ARMv8 Crypto Extensions) ist AES-GCM ebenso sicher und schneller. Die Richtlinie folgt hier der Vorgabe, nicht einer kryptografischen Notwendigkeit.
 - **Probe-Handshake:** Die zweite Verbindung verrät dem Server nichts Neues, kostet aber bei jedem blockierten Server einen zusätzlichen Roundtrip.
+- **Kein automatisches Neuladen:** Chromium lädt Fehlerseiten bei Netzwerkfehlern selbständig neu. Die Strict-TLS-Warnseite ist davon wie echte Zertifikatsfehler ausgenommen.
 
 ### Wichtige Dateien
 
@@ -70,6 +72,21 @@ Nativ über Chromiums `subresource_filter`, nicht über uBlock Origin: Android-C
 - Paketname `org.sechromium.browser`, App-Name „Sechromium“. Icons sind unverändert. Sechromium lässt sich neben anderen Chromium-Builds installieren.
 - In der Seiteninfo stehen unter „Verbindung“ TLS-Version, Cipher, Gruppe und „Post-Quanten-Schlüsselaustausch: ja (X25519MLKEM768)/nein“. Das gilt auch für sichere Seiten, bei denen Android sonst keine Details zeigt.
 - Post-Quanten ist in Chromium 158 Standard (`kDefaultSSLSupportedGroups`, X25519MLKEM768 zuerst, auch für QUIC). Verwirft eine Middlebox den größeren ClientHello, gibt es keinen automatischen Retry ohne PQ.
+
+## Passwort-Manager-Apps (Autofill und Passkeys)
+
+Sechromium für Android hat keine Erweiterungen. Passwort-Manager wie Bitwarden, KeePassDX oder Proton Pass arbeiten stattdessen über die Android-Schnittstellen. Es gibt keinen anbieterspezifischen Code.
+
+- **Autofill-Dienst:** Formulare gehen als virtuelle Ansicht mit der Domain der Seite an den Android-Autofill-Dienst. Die App schlägt Zugangsdaten vor, füllt sie aus und bietet das Speichern an. Upstream-Chrome tut das nur nach ausdrücklichem Opt-in. Sechromium tut es standardmäßig, sobald ein anderer Dienst als „Autofill mit Google“ eingestellt ist und der Nutzer nicht ausdrücklich das eingebaute Autofill gewählt hat (Einstellung `sechromium.autofill.built_in_autofill_chosen`). Bestehende Installationen stellen beim nächsten Start einmalig um. Eine frühere ausdrückliche Wahl des eingebauten Autofills bleibt erhalten.
+- **Passkeys (Android 14+):** Im Drittanbieter-Modus gehen WebAuthn-Anfragen an den Android Credential Manager, wo z. B. Bitwarden als Anbieter erscheint, auch mit Passkey-Vorschlägen in Anmeldefeldern. Google Play-Dienste sind dafür nicht nötig (`CredManSupportProvider` und `AuthenticatorImpl` lassen die Play-Dienste-Prüfung in diesem Modus weg).
+- **Einrichtung:** In der App den Autofill-Dienst aktivieren und in Android als bevorzugten Dienst (ab Android 14 auch für Passkeys) wählen, dann Sechromium vollständig beenden und neu starten. Für Passkeys muss Bitwarden Sechromium als privilegierte App akzeptieren.
+- **Schalter:** Einstellungen › Autofill and passwords › Autofill services. „Autofill with Google“ (Bezeichnung von Upstream) bedeutet hier das eingebaute Autofill und den eingebauten Passwortmanager, ohne Google-Konto.
+- **Grenzen:**
+  - Die Umstellung gilt für jeden Dienst außer „Autofill mit Google“, auch für Herstellerdienste wie Samsung Pass. Eingebauter Passwortmanager, Adress-Autofill und Speichern-Abfragen sind dann aus; gespeicherte Passwörter bleiben erhalten, werden aber nicht ausgefüllt.
+  - Kein Ausfüllen auf `http://`-Seiten und kein WebAuthn auf Seiten mit Zertifikatsfehlern (wie Upstream).
+  - Ein Wechsel des Dienstes oder Passkey-Anbieters wirkt erst nach einem vollständigen Neustart.
+  - Ohne Play-Dienste keine automatische Passkey-Erstellung bei Passwort-Anmeldung (`create()` mit `mediation: "conditional"`) und keine Secure Payment Confirmation.
+  - Die Vertrauensfreigabe in Bitwarden hängt an Paketname und Signaturzertifikat. Test-APKs sind mit dem öffentlichen Chromium-Debug-Schlüssel signiert; Passkeys deshalb nur mit Release-APKs produktiv nutzen.
 
 ## Android-Anpassungen an ungoogled-chromium
 

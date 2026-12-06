@@ -1,0 +1,347 @@
+Sechromium Android: use the Android autofill service and Credential Manager
+by default.
+
+Upstream Chrome on Android sends web forms to the Android autofill framework
+(virtual view structure, the "Autofill using another service" mode) only
+after the user opts in under Settings > Autofill and passwords > Autofill
+services. Until then, a password manager app that is set as the Android
+autofill service cannot fill logins in the browser except through
+accessibility or the keyboard.
+
+This patch makes the Android autofill service the default:
+
+- AutofillClientProviderUtils.getAndroidAutofillFrameworkAvailability()
+  reports AVAILABLE when an autofill service other than Autofill with Google
+  is set and the user has not chosen the built-in autofill. The policy,
+  "autofill not supported", "unknown service" and "Autofill with Google"
+  checks still come first and are unchanged. Everything else follows from
+  this one decision, as upstream: AutofillClientProvider stores
+  autofill.using_virtual_view_structure and the service package at startup,
+  tabs use AndroidAutofillClient and expose forms as a virtual view
+  structure, the renderer uses the platform autofill configuration, and
+  ChromeAuthenticatorFactory switches WebAuthn to CHROME_3PP_ENABLED
+  (Android Credential Manager).
+- The new profile pref sechromium.autofill.built_in_autofill_chosen stores
+  the choice the user confirms in the Autofill services settings (true for
+  the built-in autofill, false for another service). The radio buttons and
+  the restart dialog are unchanged. An explicit built-in choice is never
+  overridden. Profiles that chose the built-in autofill before this pref
+  existed are detected by the empty package name that the settings store as
+  a user value in autofill.third_party_package_used_for_platform_autofill.
+- AutofillClientProviderFactory creates the provider together with the
+  profile on Android instead of on first use. The decision and the pref are
+  then final before the first tab reads its renderer preferences, so the
+  renderer frames of that tab already use the platform autofill
+  configuration (it is fixed when a frame is created). Upstream does not
+  need this because the pref only changes after a restart there.
+- Existing profiles without such a choice switch once, at the next start,
+  without a prompt. This applies to every non-Google autofill service,
+  including OEM defaults such as Samsung Pass. In this mode the built-in
+  password manager, address autofill and their save prompts are off; saved
+  passwords stay in the built-in store but are not filled. Choosing the
+  built-in autofill in the settings switches back.
+
+Nothing in this patch is specific to a password manager. Any app that
+implements the Android autofill service (and, for passkeys, a Credential
+Manager provider) works.
+
+Passkeys from third-party providers (Android 14 and newer): in
+CHROME_3PP_ENABLED mode WebAuthn requests go only to the Android Credential
+Manager, which uses the platform android.credentials API. Upstream still
+requires a recent Google Play services build for that path. On devices
+without Play services, this patch:
+
+- skips the Play services version check in CredManSupportProvider in
+  CHROME_3PP_ENABLED mode (Android 14 and the CREDENTIAL_SERVICE check
+  remain). A failed version check in another mode is no longer cached, so
+  an early evaluation in CHROME mode (e.g. by Secure Payment Confirmation)
+  does not disable Credential Manager for later CHROME_3PP_ENABLED
+  requests in the same process;
+- lets AuthenticatorImpl.hasCredentialBackend() and
+  couldSupportConditionalMediation() accept Credential Manager alone in that
+  mode, so create(), get(), isUserVerifyingPlatformAuthenticatorAvailable()
+  and conditional mediation (passkey suggestions on autocomplete="webauthn"
+  fields) work. Conditional create (create() with mediation "conditional")
+  is served by Play services in every mode: the conditionalCreate client
+  capability is reported only with Play services, and without them
+  AuthenticatorImpl.makeCredential() rejects such requests with
+  NotAllowedError before they reach the Play services client;
+- sends create() requests with residentKey=discouraged to Credential
+  Manager instead of failing when Play services are not available. Secure
+  Payment Confirmation still requires Play services.
+
+Devices with Play services keep the upstream behaviour in all modes.
+
+Known limits (upstream): no third-party autofill on http:// pages
+(platform autofill requires a secure context), no WebAuthn on pages with
+certificate errors, and a change of the Android autofill or credential
+provider takes effect after Sechromium is restarted.
+
+Files: components/autofill/core/common/autofill_prefs.{h,cc},
+chrome/browser/ui/autofill/autofill_client_provider_factory.{h,cc},
+AutofillClientProviderUtils.java, AutofillOptionsMediator.java,
+CredManSupportProvider.java, AuthenticatorImpl.java,
+Fido2CredentialRequest.java. No ungoogled-chromium or other Sechromium patch
+touches these code paths.
+
+diff --git a/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/AutofillClientProviderUtils.java b/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/AutofillClientProviderUtils.java
+index ffa64d8..c5ccc75 100644
+--- a/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/AutofillClientProviderUtils.java
++++ b/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/AutofillClientProviderUtils.java
+@@ -105,6 +105,11 @@ public class AutofillClientProviderUtils {
+         if (AWG_PACKAGE_NAME.equals(autofillServicePackage)) {
+             return AndroidAutofillAvailabilityStatus.ANDROID_AUTOFILL_SERVICE_IS_GOOGLE;
+         }
++        // Unless the user chose the built-in autofill, forms are filled by the Android autofill
++        // service set on the device (e.g. a third-party password manager).
++        if (!hasChosenBuiltInAutofill(prefs)) {
++            return AndroidAutofillAvailabilityStatus.AVAILABLE;
++        }
+         // If the user explicitly chose the current Autofill Service before, use it again. The
+         // browser may default to built-in Autofill while the preferred provider is unavailable.
+         String storedPackage =
+@@ -126,6 +131,22 @@ public class AutofillClientProviderUtils {
+                 : AndroidAutofillAvailabilityStatus.SETTING_TURNED_OFF;
+     }
+ 
++    /**
++     * Returns whether the user chose the built-in autofill over the Android autofill service in
++     * the Autofill services settings.
++     */
++    private static boolean hasChosenBuiltInAutofill(PrefService prefs) {
++        if (!prefs.isDefaultValuePreference(Pref.SECHROMIUM_BUILT_IN_AUTOFILL_CHOSEN)) {
++            return prefs.getBoolean(Pref.SECHROMIUM_BUILT_IN_AUTOFILL_CHOSEN);
++        }
++        // Profiles without a recorded choice may still have chosen the built-in autofill before
++        // the choice was recorded: confirming it in the settings stores an empty package name as
++        // a user value. Otherwise, the package pref only ever holds a non-empty package name.
++        final String packagePref = Pref.AUTOFILL_THIRD_PARTY_PACKAGE_USED_FOR_PLATFORM_AUTOFILL;
++        return !prefs.isDefaultValuePreference(packagePref)
++                && TextUtils.isEmpty(prefs.getString(packagePref));
++    }
++
+     @CalledByNative
+     public static void setThirdPartyModePref(boolean usesPlatformAutofill) {
+         SharedPreferencesManager prefManager = ChromeSharedPreferences.getInstance();
+diff --git a/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/settings/options/AutofillOptionsMediator.java b/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/settings/options/AutofillOptionsMediator.java
+index 904cad6..878e966 100644
+--- a/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/settings/options/AutofillOptionsMediator.java
++++ b/chrome/browser/autofill/android/java/src/org/chromium/chrome/browser/autofill/settings/options/AutofillOptionsMediator.java
+@@ -354,6 +354,9 @@ public class AutofillOptionsMediator implements ModalDialogProperties.Controller
+                         mModel.get(THIRD_PARTY_AUTOFILL_ENABLED));
+         AutofillClientProviderUtils.updatePackageUsedForAutofill(
+                 prefs(), mModel.get(THIRD_PARTY_AUTOFILL_ENABLED));
++        prefs().setBoolean(
++                        Pref.SECHROMIUM_BUILT_IN_AUTOFILL_CHOSEN,
++                        !mModel.get(THIRD_PARTY_AUTOFILL_ENABLED));
+         RecordHistogram.recordBooleanHistogram(
+                 HISTOGRAM_USE_THIRD_PARTY_FILLING, mModel.get(THIRD_PARTY_AUTOFILL_ENABLED));
+         ProfileManagerUtils.flushPersistentDataForAllProfiles();
+diff --git a/chrome/browser/ui/autofill/autofill_client_provider_factory.cc b/chrome/browser/ui/autofill/autofill_client_provider_factory.cc
+index 4f2af6b..7fa97d6 100644
+--- a/chrome/browser/ui/autofill/autofill_client_provider_factory.cc
++++ b/chrome/browser/ui/autofill/autofill_client_provider_factory.cc
+@@ -61,4 +61,14 @@ AutofillClientProviderFactory::BuildServiceInstanceForBrowserContext(
+       Profile::FromBrowserContext(context)->GetPrefs());
+ }
+ 
++#if BUILDFLAG(IS_ANDROID)
++// The provider decides between platform and built-in autofill and stores the
++// decision in prefs::kAutofillUsingPlatformAutofill, which renderer
++// preferences are derived from. Creating it with the profile makes the pref
++// final before the first WebContents and its renderer frames are set up.
++bool AutofillClientProviderFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++#endif  // BUILDFLAG(IS_ANDROID)
++
+ }  // namespace autofill
+diff --git a/chrome/browser/ui/autofill/autofill_client_provider_factory.h b/chrome/browser/ui/autofill/autofill_client_provider_factory.h
+index 6abe1d5..17acdfb 100644
+--- a/chrome/browser/ui/autofill/autofill_client_provider_factory.h
++++ b/chrome/browser/ui/autofill/autofill_client_provider_factory.h
+@@ -6,6 +6,7 @@
+ #define CHROME_BROWSER_UI_AUTOFILL_AUTOFILL_CLIENT_PROVIDER_FACTORY_H_
+ 
+ #include "base/no_destructor.h"
++#include "build/build_config.h"
+ #include "chrome/browser/profiles/profile_keyed_service_factory.h"
+ 
+ class Profile;
+@@ -14,7 +15,8 @@ namespace autofill {
+ class AutofillClientProvider;
+ 
+ // A factory for creating one `AutofillClientProvider` per browser context. It's
+-// lazily created on first use. It provides a provider for off-the-record tabs.
++// lazily created on first use, except on Android, where it's created with the
++// browser context. It provides a provider for off-the-record tabs.
+ class AutofillClientProviderFactory : public ProfileKeyedServiceFactory {
+  public:
+   static AutofillClientProviderFactory* GetInstance();
+@@ -32,6 +34,9 @@ class AutofillClientProviderFactory : public ProfileKeyedServiceFactory {
+ 
+   std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
+       content::BrowserContext* profile) const override;
++#if BUILDFLAG(IS_ANDROID)
++  bool ServiceIsCreatedWithBrowserContext() const override;
++#endif  // BUILDFLAG(IS_ANDROID)
+ };
+ 
+ }  // namespace autofill
+diff --git a/components/autofill/core/common/autofill_prefs.cc b/components/autofill/core/common/autofill_prefs.cc
+index c5a48e9..af323d3 100644
+--- a/components/autofill/core/common/autofill_prefs.cc
++++ b/components/autofill/core/common/autofill_prefs.cc
+@@ -146,6 +146,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+                                 true);
+   registry->RegisterStringPref(
+       kAutofillThirdPartyPackageUsedForPlatformAutofill, "");
++  registry->RegisterBooleanPref(kSechromiumBuiltInAutofillChosen, false);
+   registry->RegisterBooleanPref(
+       kFacilitatedPaymentsEwallet, /*default_value=*/true,
+       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
+diff --git a/components/autofill/core/common/autofill_prefs.h b/components/autofill/core/common/autofill_prefs.h
+index 7fc868f..23eb21f 100644
+--- a/components/autofill/core/common/autofill_prefs.h
++++ b/components/autofill/core/common/autofill_prefs.h
+@@ -250,6 +250,12 @@ inline constexpr char kAutofillThirdPartyPasswordManagersAllowed[] =
+ // Autofill should be used.
+ inline constexpr char kAutofillThirdPartyPackageUsedForPlatformAutofill[] =
+     "autofill.third_party_package_used_for_platform_autofill";
++// Boolean storing the last choice the user confirmed in the Autofill services
++// settings: true for the built-in autofill, false for the Android autofill
++// service. While the user has made no choice, the Android autofill service is
++// used whenever a service other than Autofill with Google is set.
++inline constexpr char kSechromiumBuiltInAutofillChosen[] =
++    "sechromium.autofill.built_in_autofill_chosen";
+ inline constexpr char kFacilitatedPaymentsEwallet[] =
+     "facilitated_payments.ewallet";
+ inline constexpr char kFacilitatedPaymentsEwalletAccountLinking[] =
+diff --git a/components/webauthn/android/java/src/org/chromium/components/webauthn/AuthenticatorImpl.java b/components/webauthn/android/java/src/org/chromium/components/webauthn/AuthenticatorImpl.java
+index 6b16b28..8cd8967 100644
+--- a/components/webauthn/android/java/src/org/chromium/components/webauthn/AuthenticatorImpl.java
++++ b/components/webauthn/android/java/src/org/chromium/components/webauthn/AuthenticatorImpl.java
+@@ -8,6 +8,7 @@ import static org.chromium.build.NullUtil.assertNonNull;
+ import static org.chromium.build.NullUtil.assumeNonNull;
+ import static org.chromium.components.webauthn.WebauthnLogger.log;
+ import static org.chromium.components.webauthn.WebauthnLogger.updateLogState;
++import static org.chromium.components.webauthn.WebauthnModeProvider.is;
+ import static org.chromium.components.webauthn.WebauthnModeProvider.isChrome;
+ 
+ import android.annotation.SuppressLint;
+@@ -219,6 +220,18 @@ public final class AuthenticatorImpl implements Authenticator, AuthenticationCon
+                                     .build()));
+             return;
+         }
++        // Conditional create is served by Google Play services only, also when other requests
++        // go to Android Credential Manager.
++        if (options.isConditional && !GmsCoreUtils.isWebauthnSupported()) {
++            mRequestCallback.onComplete(
++                    WebauthnRequestResponse.forFailedMakeCredential(
++                            AuthenticatorStatus.NOT_ALLOWED_ERROR,
++                            new RequestMetrics.Builder()
++                                    .setMakeCredentialOutcome(
++                                            MakeCredentialOutcome.CONDITIONAL_CREATE_FAILURE)
++                                    .build()));
++            return;
++        }
+ 
+         if (mWebContents != null && mWebContents.getVisibility() != Visibility.VISIBLE) {
+             requestCallback.onComplete(
+@@ -361,17 +374,30 @@ public final class AuthenticatorImpl implements Authenticator, AuthenticationCon
+     }
+ 
+     private boolean couldSupportConditionalMediation() {
+-        return GmsCoreUtils.isWebauthnSupported() && isChrome(mWebContents);
++        return (GmsCoreUtils.isWebauthnSupported() || usesOnlyCredMan())
++                && isChrome(mWebContents);
++    }
++
++    /**
++     * Returns whether Chrome serves all WebAuthn requests of this WebContents through Android
++     * Credential Manager, i.e. the user's credential providers. This is the case in third-party
++     * password manager mode and does not require Google Play services.
++     */
++    private boolean usesOnlyCredMan() {
++        return is(mWebContents, WebauthnMode.CHROME_3PP_ENABLED)
++                && CredManSupportProvider.getCredManSupport()
++                        == CredManSupport.FULL_UNLESS_INAPPLICABLE;
+     }
+ 
+     /**
+      * Returns whether there is a backend that can serve requests from this WebContents. Chrome uses
+-     * GMSCore. Other embedders, e.g. WebView, cannot receive activity results, so they need either
+-     * Android Credential Manager or a GMSCore that can respond via ResultReceiver.
++     * GMSCore, or only Android Credential Manager in third-party password manager mode. Other
++     * embedders, e.g. WebView, cannot receive activity results, so they need either Android
++     * Credential Manager or a GMSCore that can respond via ResultReceiver.
+      */
+     private boolean hasCredentialBackend() {
+         if (isChrome(mWebContents)) {
+-            return GmsCoreUtils.isWebauthnSupported();
++            return GmsCoreUtils.isWebauthnSupported() || usesOnlyCredMan();
+         }
+         return (GmsCoreUtils.isWebauthnSupported() && GmsCoreUtils.isResultReceiverSupported())
+                 || CredManSupportProvider.getCredManSupportForWebView() != CredManSupport.DISABLED;
+@@ -455,7 +481,11 @@ public final class AuthenticatorImpl implements Authenticator, AuthenticationCon
+                             capabilities.add(
+                                     createWebAuthnClientCapability(
+                                             AuthenticatorConstants.CAPABILITY_CONDITIONAL_CREATE,
+-                                            isUvpaa && couldSupportConditionalMediation()));
++                                            // Conditional create is served by Google Play
++                                            // services only.
++                                            isUvpaa
++                                                    && couldSupportConditionalMediation()
++                                                    && GmsCoreUtils.isWebauthnSupported()));
+                             capabilities.add(
+                                     createWebAuthnClientCapability(
+                                             AuthenticatorConstants.CAPABILITY_IMMEDIATE_GET,
+diff --git a/components/webauthn/android/java/src/org/chromium/components/webauthn/Fido2CredentialRequest.java b/components/webauthn/android/java/src/org/chromium/components/webauthn/Fido2CredentialRequest.java
+index ff61d9c..ed0fe20 100644
+--- a/components/webauthn/android/java/src/org/chromium/components/webauthn/Fido2CredentialRequest.java
++++ b/components/webauthn/android/java/src/org/chromium/components/webauthn/Fido2CredentialRequest.java
+@@ -430,7 +430,10 @@ public class Fido2CredentialRequest implements WebauthnBrowserBridge.Provider {
+         //
+         // Payments requests are also routed to Play Services since we haven't
+         // defined how SPC works in CredMan yet.
+-        if (!rkDiscouraged
++        //
++        // Without Play Services, CredMan is the only option in ONLY_CRED_MAN
++        // mode, so residentKey=discouraged requests are sent there as well.
++        if ((!rkDiscouraged || !mPlayServicesAvailable)
+                 && !options.isPaymentCredentialCreation
+                 && getBarrierMode() == Barrier.Mode.ONLY_CRED_MAN) {
+             int result =
+diff --git a/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManSupportProvider.java b/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManSupportProvider.java
+index 7c34e18..1e4047c 100644
+--- a/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManSupportProvider.java
++++ b/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManSupportProvider.java
+@@ -66,10 +66,15 @@ public class CredManSupportProvider {
+             log(TAG, "Disabled because of Android version.");
+             return sCredManSupport;
+         }
+-        if (notSkippedBecauseInTests() && hasOldGmsVersion()) {
+-            sCredManSupport = CredManSupport.DISABLED;
++        boolean isChrome3pPwmMode =
++                WebauthnModeProvider.getInstance().getGlobalWebauthnMode()
++                        == WebauthnMode.CHROME_3PP_ENABLED;
++        // In CHROME_3PP_ENABLED mode CredMan is the only backend. It is served by the platform
++        // Credential Manager and does not depend on Google Play services. The result is not
++        // cached because the global mode can change to CHROME_3PP_ENABLED later in the process.
++        if (!isChrome3pPwmMode && notSkippedBecauseInTests() && hasOldGmsVersion()) {
+             log(TAG, "Disabled because of old GMS version.");
+-            return sCredManSupport;
++            return CredManSupport.DISABLED;
+         }
+         if (notSkippedBecauseInTests()
+                 && ContextUtils.getApplicationContext().getSystemService(Context.CREDENTIAL_SERVICE)
+@@ -88,9 +93,6 @@ public class CredManSupportProvider {
+                 sOverrideForcesGpm != TriState.NOT_SET
+                         ? sOverrideForcesGpm == TriState.TRUE
+                         : customUiRecommended;
+-        boolean isChrome3pPwmMode =
+-                WebauthnModeProvider.getInstance().getGlobalWebauthnMode()
+-                        == WebauthnMode.CHROME_3PP_ENABLED;
+         // In CHROME_3PP_ENABLED mode Chrome does not use FIDO2 APIs parallel with CredMan. This
+         // is because Chrome's Password Manager capabilities are disabled.
+         sCredManSupport =

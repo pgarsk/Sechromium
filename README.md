@@ -8,6 +8,7 @@ Android-Browser auf Basis von [ungoogled-chromium](https://github.com/ungoogled-
 - **Post-Quanten-Schlüsselaustausch:** `X25519MLKEM768` wird bevorzugt und in den Seiteninformationen angezeigt.
 - **Werbe- und Trackerblocker:** Nativ, auf Basis von EasyList, EasyPrivacy und den uBlock-Origin-Listen. Pro Seite abschaltbar.
 - **Script-Blocker:** JavaScript und weitere Fähigkeiten (WebGL, WebAssembly, Medien, Frames, Fonts, lokales Netz …) sind pro Site steuerbar: Standard, vertrauenswürdig, nicht vertrauenswürdig oder benutzerdefiniert, auch temporär. Bedienung über einen Toolbar-Button. Ohne Freigabe: lokales Netz hart gesperrt, kein Datenabfluss per CSS-Attribut-Selektoren, WebGL, WebGPU und WebAssembly auch in Workern gesperrt. Import und Export im NoScript-JSON-Format.
+- **Passwort-Manager-Apps:** Bitwarden und andere Apps füllen Logins über den Android-Autofill-Dienst aus, Passkeys laufen über den Android Credential Manager (ab Android 14), auch ohne Google Play-Dienste.
 - **Anti-Fingerprinting:** Canvas, WebGL, Audio, Hardware-Werte und Bildschirmgröße werden pro Seite und Sitzung randomisiert. Zeitzone (UTC), Sprache (en-US), Client Hints und Arbeitsspeicher werden einheitlich gemeldet.
 
 Details zu Umsetzung und Grenzen: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
