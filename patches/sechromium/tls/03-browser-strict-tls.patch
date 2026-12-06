@@ -1,4 +1,4 @@
-# Sechromium strict TLS (3/3): browser. Exceptions (30 days per server), interstitial, subresource message, chrome://flags entry, strings.
+# Sechromium strict TLS (3/3): browser. Exceptions (30 days per server), interstitial (excluded from error-page auto-reload), subresource message, chrome://flags entry, strings.
 
 diff --git a/chrome/app/generated_resources.grd b/chrome/app/generated_resources.grd
 index b9d0f60..f67baaa 100644
@@ -1635,6 +1635,20 @@ index bad10d0..9b8388f 100644
   protected:
    content::BrowserTaskEnvironment task_environment_;
  
+diff --git a/components/error_page/content/browser/net_error_auto_reloader.cc b/components/error_page/content/browser/net_error_auto_reloader.cc
+index b8b855c..73fec75 100644
+--- a/components/error_page/content/browser/net_error_auto_reloader.cc
++++ b/components/error_page/content/browser/net_error_auto_reloader.cc
+@@ -38,6 +38,9 @@ bool ShouldAutoReload(content::NavigationHandle* handle) {
+          // handshake_failure alert.
+          // https://crbug.com/431387
+          net_error != net::ERR_SSL_PROTOCOL_ERROR &&
++         // Sechromium: the strict TLS policy rejects the server's TLS
++         // configuration; reloading cannot change that.
++         net_error != net::ERR_SSL_SECHROMIUM_STRICT_TLS &&
+          // Do not trigger for blocklisted URLs.
+          // https://crbug.com/803839
+          // Do not trigger for requests that were blocked by the browser itself.
 diff --git a/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java b/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java
 index a09dc31..9127081 100644
 --- a/components/messages/android/java/src/org/chromium/components/messages/MessagesMetrics.java
