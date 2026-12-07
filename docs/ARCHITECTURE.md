@@ -9,7 +9,7 @@ Sechromium = ungoogled-chromium `158.0.8127.107-1` + Patches unter `patches/sech
 | Branding, Seiteninfo (TLS + Post-Quanten) | `android/01…02` | – |
 | Passwort-Manager-Apps (Android-Autofill-Dienst, Passkeys) | `android/03` | Einstellungen › Autofill and passwords › Autofill services |
 | Anti-Fingerprinting (pro Seite randomisiert bzw. vereinheitlicht) | `privacy/02…12` | `chrome://flags/#fingerprinting-*`, `#reduced-system-info`, `#spoof-webgl-info`, `#netinfo-constant-type` |
-| Script-Blocker: Vertrauensstufen und Fähigkeiten pro Site | `script-blocker/01…06` | Toolbar-Button; Einstellungen › Script-Blocker |
+| Script-Blocker: Vertrauensstufen und Fähigkeiten pro Site | `script-blocker/01…07` | Toolbar-Button; Einstellungen › Script-Blocker |
 
 ## Strikte TLS-Richtlinie
 
@@ -141,6 +141,9 @@ Eigenständige Implementierung, kompatibel mit dem JSON-Einstellungsformat von N
 ### Bedienung
 
 - **Toolbar-Button** (adaptiver Platz): Das Symbol zeigt mit einem Zähler, wie viele Anfragen auf der Seite blockiert wurden. Ein Tipp öffnet ein Bottom Sheet mit allen Sites der Seite. Pro Site wählt man Standard, Temporär vertrauen, Vertrauen, Nicht vertrauen oder Benutzerdefiniert. Dazu kommen „Seite temporär vertrauen“ und „Temporäre Freigaben widerrufen“. Beim Schließen wird bei Änderungen neu geladen.
+- **Skripte blockierter Seiten:** Darf ein Dokument kein JavaScript ausführen, lädt Chromium dessen externe Skripte gar nicht erst. Der Renderer meldet die Skript-URLs deshalb ohne Anfrage an den Browser (`script-blocker/07`), damit ihre Sites im Sheet erscheinen und freigegeben werden können. Der Browser wertet eine Meldung nur, wenn er dem meldenden Dokument selbst `script` verweigert, und zeigt die Entscheidung, die eine Anfrage nach der vollen URL bekäme. Nicht gemeldet werden Skripte in Frames mit `sandbox` ohne `allow-scripts`, `nomodule`-Skripte, Nicht-HTTP(S)-URLs, vom Werbeblocker abgewiesene Skripte und als Mixed Content blockierte `http:`-Skripte. Höchstens 512 URLs aus 128 Herkünften pro Dokument und 1000 Herkünfte pro Seite.
+- **Zeilen im Sheet:** Herkünfte werden nach dem Regelschlüssel gruppiert, unter dem sie bearbeitet werden. Ohne eigene Regel gibt es eine Zeile pro Domain und Schlüsselart (HTTPS: `§:example.com`, HTTP: `http://example.com`). Eine Subdomain mit eigener Regel bekommt eine eigene Zeile mit eigenem Status.
+- „Seite temporär vertrauen“ vertraut allen gelisteten Sites mit Stufe DEFAULT, also auch den gemeldeten Skript-Sites (einschließlich Tracker-Domains).
 - **Einstellungen › Script-Blocker:** Ein-/Ausschalter, Voreinstellungen, Liste der Regeln, Import und Export.
 - **Import:** NoScript-JSON (`policy` mit `sites`, `DEFAULT`, `TRUSTED`, `UNTRUSTED`, Kontextregeln, temporären Einträgen) und reine Site-Listen (`[UNTRUSTED]` als Abschnittsmarke). Wahlweise zusammenführen oder ersetzen. `xssUserChoices` wird übernommen und gespeichert.
 - **Export:** JSON im selben Format, wieder importierbar.
@@ -149,6 +152,7 @@ Eigenständige Implementierung, kompatibel mit dem JSON-Einstellungsformat von N
 
 - Kein XSS-Filter. `xssUserChoices` wird nur gespeichert.
 - Abgefangene WebSockets verlieren die DevTools-Zusatzheader.
+- Sheet-Einträge: Skripte, die erst ein blockiertes Skript nachladen würde (eingefügte `<script>`, `import()`, statische Modul-Importe), erscheinen erst nach Freigabe des ladenden Skripts und Neuladen. Skripte aus dem Speicher-Cache des Renderers oder von einem Service Worker sowie Anfragen von Shared und Service Workern werden nicht gelistet. Skripte in `<noscript>` blockierter Dokumente werden mitgemeldet. Chromiums Preload-Scanner fordert Skripte aus dem ersten Teil eines blockierten Dokuments weiterhin vorab an; bei erlaubten Sites gehen diese Anfragen ins Netz, obwohl das Skript nicht läuft.
 - Leere Anfangsdokumente (`about:blank` vor dem ersten Commit) übernehmen nur `webgl` und `wasm` vom Erzeuger, `lan` prüft der Browser auch für sie. Für die übrigen Renderer-Einstellungen (`unchecked_css`, `lazy_load`, `noscript`) gelten Standardwerte. Liegt der Erzeuger in einem anderen Prozess, gelten bis zur ersten Navigation auch für `webgl` und `wasm` die Standardwerte; Skripte des Erzeugers erreichen das Dokument dann nicht.
 - `webgl`/`wasm`:
   - Ein bereits übersetztes `WebAssembly.Module`, das ein erlaubter Kontext per `postMessage` an einen gesperrten Kontext im selben Agent-Cluster schickt, lässt sich dort instanziieren (V8 prüft dabei die Codeerzeugung nicht).

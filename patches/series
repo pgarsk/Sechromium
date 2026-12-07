@@ -29,3 +29,4 @@ sechromium/script-blocker/05-lan-hard-block.patch
 sechromium/script-blocker/06-unchecked-css.patch
 sechromium/adblock/05-filter-list-credits.patch
 sechromium/android/03-third-party-autofill.patch
+sechromium/script-blocker/07-report-unfetched-scripts.patch

@@ -1,0 +1,665 @@
+# Sechromium Script Blocker: list the sites of scripts that a blocked
+# document does not load.
+# A document that may not run script never fetches its external scripts:
+# Blink stops preparing a <script src> before the URL is even resolved. The
+# toolbar sheet, which lists the origins seen by the request proxy, therefore
+# missed most third-party script sites of blocked pages (only scripts in the
+# first chunk of the document, which the preload scanner requests, showed
+# up), and they could not be allowed from the sheet.
+#
+# Now the renderer reports the URL of each external classic or module script
+# (HTML <script src>, SVG <script href>) that a script-blocked document skips,
+# without any request:
+# - ScriptLoader::PrepareScript, where scripting is found disabled, calls the
+#   new WebContentSettingsClient::DidNotLoadScript() for http(s) URLs of
+#   frames whose content settings disallow script. The URL is the one the
+#   fetch would request: http URLs are upgraded under
+#   upgrade-insecure-requests, and http URLs that would be blocked as mixed
+#   content (insecure content not allowed for the site) are not reported.
+#   Sandboxed documents (no allow-scripts), nomodule classic scripts, empty
+#   src values and URLs that the ad blocker rejects are not reported either.
+# - ContentSettingsAgentImpl sends each script URL (without fragment) once
+#   per document, at most 512 URLs from at most 128 origins per document,
+#   over the existing ContentSettingsManager pipe (new method
+#   OnScriptNotLoaded, with the frame token). The full URL is sent because
+#   rules can match URL prefixes.
+# - The browser resolves the frame from the renderer's process and the token
+#   and hands the report to PageSpecificContentSettings::Delegate, which calls
+#   script_blocker::RecordUnloadedScript(). The report is accepted only if
+#   the Script Blocker is enforced, the frame is active, prerendering or in
+#   the back/forward cache, and the policy denies "script" to the frame's
+#   document. The script's origin is listed with the decision a request for
+#   the script would get (evaluated for the full URL, so URL-prefix rules
+#   apply): blocked (and counted in the badge) unless the script may run in
+#   this page. The renderer only names a URL; it cannot change any decision.
+#
+# The page data keeps at most 1000 origins per page, and loads in fenced
+# frames are listed for the page that embeds them.
+#
+# The sheet groups origins by the key under which their rule is edited
+# instead of by registrable domain. Origins without a rule of their own share
+# one row per registrable domain and key kind: https origins are edited under
+# the HTTPS-only key ("§:example.com"), http origins under the plain key, so
+# http and https origins of a domain now get separate rows, each with its own
+# badge count (if both are listed, the http row is labelled
+# "http://example.com"). An origin
+# with its own rule (e.g. an UNTRUSTED subdomain of a TRUSTED site) gets its
+# own row, status and badge count instead of being shown with the status of
+# the first origin of its domain.
+#
+# "Trust page temporarily" trusts every listed DEFAULT site, so it now also
+# covers the script sites of blocked pages that were missing before.
+#
+# Not covered: scripts that a blocked script would load (they appear once the
+# parent script runs), static imports of module scripts, and scripts loaded
+# by shared and service workers.
+diff --git a/chrome/browser/content_settings/page_specific_content_settings_delegate.cc b/chrome/browser/content_settings/page_specific_content_settings_delegate.cc
+index 32913c2..add3150 100644
+--- a/chrome/browser/content_settings/page_specific_content_settings_delegate.cc
++++ b/chrome/browser/content_settings/page_specific_content_settings_delegate.cc
+@@ -335,6 +335,13 @@ void PageSpecificContentSettingsDelegate::UpdateRendererContentSettings(
+   script_blocker::UpdateRendererContentSettings(navigation_handle, settings);
+ }
+ 
++void PageSpecificContentSettingsDelegate::OnScriptNotLoaded(
++    content::RenderFrameHost* render_frame_host,
++    const GURL& script_url) {
++  // Sechromium: the Script Blocker lists the script's origin.
++  script_blocker::RecordUnloadedScript(render_frame_host, script_url);
++}
++
+ bool PageSpecificContentSettingsDelegate::IsFrameAllowlistedForJavaScript(
+     content::RenderFrameHost* render_frame_host) {
+ #if BUILDFLAG(ENABLE_PDF)
+diff --git a/chrome/browser/content_settings/page_specific_content_settings_delegate.h b/chrome/browser/content_settings/page_specific_content_settings_delegate.h
+index 2d09bc1..db583a8 100644
+--- a/chrome/browser/content_settings/page_specific_content_settings_delegate.h
++++ b/chrome/browser/content_settings/page_specific_content_settings_delegate.h
+@@ -96,6 +96,8 @@ class PageSpecificContentSettingsDelegate
+   void UpdateRendererContentSettings(
+       content::NavigationHandle* navigation_handle,
+       blink::mojom::RendererContentSettings& settings) override;
++  void OnScriptNotLoaded(content::RenderFrameHost* render_frame_host,
++                         const GURL& script_url) override;
+   bool IsPiPWindow(content::WebContents* web_contents) override;
+ 
+   // content::WebContentsObserver:
+diff --git a/chrome/browser/sechromium/android/script_blocker_bridge.cc b/chrome/browser/sechromium/android/script_blocker_bridge.cc
+index 04d47e8..4a9680f 100644
+--- a/chrome/browser/sechromium/android/script_blocker_bridge.cc
++++ b/chrome/browser/sechromium/android/script_blocker_bridge.cc
+@@ -10,6 +10,7 @@
+ #include "base/android/jni_string.h"
+ #include "base/functional/bind.h"
+ #include "base/json/json_writer.h"
++#include "base/strings/strcat.h"
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
+@@ -27,9 +28,25 @@ namespace script_blocker {
+ 
+ namespace {
+ 
+-// One row of the toolbar sheet: the origins of a page that share a
+-// registrable domain.
++// The key under which the UI changes the rule of a row: the key of the rule
++// that decides now, or a new domain key.
++// A rule for a whole scheme ("https:") is not changed from a single row.
++std::string EditKey(const Evaluation& evaluation, const GURL& url) {
++  if (!evaluation.key.empty() && !evaluation.auto_trusted &&
++      !evaluation.key.ends_with(':')) {
++    return evaluation.key;
++  }
++  return DomainKeyForUrl(url, IsSecureScheme(url));
++}
++
++// One row of the toolbar sheet: the origins of a page whose rule is changed
++// under the same key. Origins without a rule of their own share a row per
++// registrable domain and key kind: https origins get the HTTPS-only key
++// ("§:example.com"), other origins the plain key, so http and https origins of
++// a domain are listed in separate rows. An origin with its own rule (e.g. a
++// subdomain) gets a row, a status and a place in the blocked count of its own.
+ struct SiteRow {
++  std::string key;
+   std::string domain;
+   GURL url;
+   bool is_top = false;
+@@ -44,18 +61,22 @@ struct PageState {
+ 
+ void AddOrigin(PageState& state,
+                std::map<std::string, size_t>& index,
++               const ScriptBlockerService& service,
+                const GURL& url,
+                CapabilitySet blocked,
+                CapabilitySet allowed,
+                bool is_top) {
+-  std::string domain = DomainKeyForUrl(url, /*secure_only=*/false);
+-  if (domain.empty()) {
++  if (DomainKeyForUrl(url, /*secure_only=*/false).empty()) {
+     return;
+   }
+-  auto [it, inserted] = index.try_emplace(domain, state.rows.size());
++  std::string key = EditKey(service.Evaluate(url, state.top_url), url);
++  auto [it, inserted] = index.try_emplace(key, state.rows.size());
+   if (inserted) {
+     SiteRow row;
+-    row.domain = domain;
++    row.key = key;
++    row.domain = key.starts_with(kSecureKeyPrefix)
++                     ? key.substr(kSecureKeyPrefix.size())
++                     : key;
+     row.url = url;
+     row.is_top = is_top;
+     state.rows.push_back(std::move(row));
+@@ -65,6 +86,21 @@ void AddOrigin(PageState& state,
+   row.allowed |= allowed;
+ }
+ 
++// Rows whose keys differ only in "§:" (HTTPS only) are told apart by the
++// scheme of the row that is not HTTPS only.
++void DisambiguateLabels(PageState& state) {
++  std::map<std::string, int> uses;
++  for (const SiteRow& row : state.rows) {
++    ++uses[row.domain];
++  }
++  for (SiteRow& row : state.rows) {
++    if (uses[row.domain] > 1 && !row.key.starts_with(kSecureKeyPrefix) &&
++        row.key.find("://") == std::string::npos) {
++      row.domain = base::StrCat({row.url.scheme(), "://", row.domain});
++    }
++  }
++}
++
+ PageState GetPageState(content::WebContents* web_contents,
+                        const ScriptBlockerService& service) {
+   PageState state;
+@@ -77,16 +113,17 @@ PageState GetPageState(content::WebContents* web_contents,
+         HasCapability(service.GetCapabilities(state.top_url, state.top_url),
+                       Capability::kScript);
+     CapabilitySet bit = CapabilityBit(Capability::kScript);
+-    AddOrigin(state, index, state.top_url, script ? 0 : bit, script ? bit : 0,
+-              /*is_top=*/true);
++    AddOrigin(state, index, service, state.top_url, script ? 0 : bit,
++              script ? bit : 0, /*is_top=*/true);
+   }
+   if (ScriptBlockerPageData* data =
+           ScriptBlockerPageData::GetForPage(web_contents->GetPrimaryPage())) {
+     for (const auto& [key, origin] : data->origins()) {
+-      AddOrigin(state, index, origin.url, origin.blocked, origin.allowed,
+-                /*is_top=*/false);
++      AddOrigin(state, index, service, origin.url, origin.blocked,
++                origin.allowed, /*is_top=*/false);
+     }
+   }
++  DisambiguateLabels(state);
+   return state;
+ }
+ 
+@@ -101,17 +138,6 @@ int CountBlocked(const PageState& state, const ScriptBlockerService& service) {
+   return count;
+ }
+ 
+-// The key under which the UI changes the rule of a row: the key of the rule
+-// that decides now, or a new domain key.
+-// A rule for a whole scheme ("https:") is not changed from a single row.
+-std::string EditKey(const Evaluation& evaluation, const GURL& url) {
+-  if (!evaluation.key.empty() && !evaluation.auto_trusted &&
+-      !evaluation.key.ends_with(':')) {
+-    return evaluation.key;
+-  }
+-  return DomainKeyForUrl(url, IsSecureScheme(url));
+-}
+-
+ std::string ToJson(const base::DictValue& dict) {
+   return base::WriteJson(dict).value_or("{}");
+ }
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+index 24810f3..765f81c 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
+@@ -282,4 +282,42 @@ void UpdateRendererContentSettings(
+   }
+ }
+ 
++void RecordUnloadedScript(content::RenderFrameHost* frame,
++                          const GURL& script_url) {
++  ScriptBlockerService* service =
++      frame ? EnforcingService(frame->GetBrowserContext()) : nullptr;
++  if (!service || !script_url.is_valid() || !script_url.SchemeIsHTTPOrHTTPS()) {
++    return;
++  }
++  // Only documents that are, or may become, part of a page shown to the user.
++  using LifecycleState = content::RenderFrameHost::LifecycleState;
++  if (!frame->IsInLifecycleState(LifecycleState::kActive) &&
++      !frame->IsInLifecycleState(LifecycleState::kPrerendering) &&
++      !frame->IsInLifecycleState(LifecycleState::kInBackForwardCache)) {
++    return;
++  }
++  GURL document_url = ScriptBlockerService::DocumentUrlForPolicy(
++      frame->GetLastCommittedURL(), frame->GetLastCommittedOrigin());
++  if (document_url.is_valid() && !document_url.SchemeIsHTTPOrHTTPS() &&
++      !document_url.SchemeIsFile()) {
++    return;
++  }
++  GURL top_url = ScriptBlockerService::TopUrlForFrame(frame);
++  if (!top_url.is_valid()) {
++    top_url = document_url;
++  }
++  // Only a document that the Script Blocker keeps from running script skips
++  // its scripts for that reason.
++  if (HasCapability(service->GetCapabilities(document_url, top_url),
++                    Capability::kScript)) {
++    return;
++  }
++  // The script's origin is shown with the decision a request for the script
++  // would get, URL-prefix rules included.
++  bool allowed = HasCapability(service->GetCapabilities(script_url, top_url),
++                               Capability::kScript);
++  ScriptBlockerPageData::Record(frame, script_url, Capability::kScript, allowed,
++                                /*is_document=*/false);
++}
++
+ }  // namespace script_blocker
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+index 2f2e32c..ea12bd2 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.h
+@@ -109,6 +109,14 @@ void UpdateRendererContentSettings(
+     content::NavigationHandle* navigation_handle,
+     blink::mojom::RendererContentSettings& settings);
+ 
++// Lists the origin of the external script at |script_url| that the document
++// in |frame| did not fetch because it may not run script. Reported by the
++// renderer, which is trusted only to name the URL; the policy decides whether
++// the report is accepted and how the origin is shown. Only used by the
++// toolbar UI.
++void RecordUnloadedScript(content::RenderFrameHost* frame,
++                          const GURL& script_url);
++
+ }  // namespace script_blocker
+ 
+ #endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_HOOKS_H_
+diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_page_data.cc b/chrome/browser/sechromium/script_blocker/script_blocker_page_data.cc
+index 1952efe..619c504 100644
+--- a/chrome/browser/sechromium/script_blocker/script_blocker_page_data.cc
++++ b/chrome/browser/sechromium/script_blocker/script_blocker_page_data.cc
+@@ -21,6 +21,9 @@ namespace {
+ 
+ constexpr base::TimeDelta kNotifyDelay = base::Milliseconds(200);
+ 
++// The most origins listed for one page.
++constexpr size_t kMaxOrigins = 1000;
++
+ ScriptBlockerPageData::ChangeCallback& GetChangeCallback() {
+   static base::NoDestructor<ScriptBlockerPageData::ChangeCallback> callback;
+   return *callback;
+@@ -48,11 +51,17 @@ void ScriptBlockerPageData::Record(content::RenderFrameHost* frame,
+   if (origin.opaque()) {
+     return;
+   }
+-  ScriptBlockerPageData* data = GetOrCreateForPage(frame->GetPage());
++  // Loads in fenced frames are listed for the page that embeds them.
++  ScriptBlockerPageData* data =
++      GetOrCreateForPage(frame->GetOutermostMainFrame()->GetPage());
+   if (!data) {
+     return;
+   }
+-  OriginState& state = data->origins_[origin.Serialize()];
++  std::string key = origin.Serialize();
++  if (data->origins_.size() >= kMaxOrigins && !data->origins_.contains(key)) {
++    return;
++  }
++  OriginState& state = data->origins_[key];
+   const OriginState before = state;
+   state.url = origin.GetURL();
+   state.has_document |= is_document;
+diff --git a/components/content_settings/browser/content_settings_manager_impl.cc b/components/content_settings/browser/content_settings_manager_impl.cc
+index 521f739..44ff60e 100644
+--- a/components/content_settings/browser/content_settings_manager_impl.cc
++++ b/components/content_settings/browser/content_settings_manager_impl.cc
+@@ -17,6 +17,7 @@
+ #include "content/public/browser/global_routing_id.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
++#include "content/public/browser/web_contents.h"
+ #include "content/public/common/content_features.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "net/base/schemeful_site.h"
+@@ -114,6 +115,24 @@ void OnContentBlockedOnUI(
+   PageSpecificContentSettings::ContentBlocked(frame_token, type);
+ }
+ 
++void OnScriptNotLoadedOnUI(
++    const content::GlobalRenderFrameHostToken& frame_token,
++    const GURL& script_url) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  content::RenderFrameHost* rfh =
++      content::RenderFrameHost::FromFrameToken(frame_token);
++  content::WebContents* web_contents =
++      rfh ? content::WebContents::FromRenderFrameHost(rfh) : nullptr;
++  if (!web_contents) {
++    return;
++  }
++  if (PageSpecificContentSettings::Delegate* delegate =
++          PageSpecificContentSettings::GetDelegateForWebContents(
++              web_contents)) {
++    delegate->OnScriptNotLoaded(rfh, script_url);
++  }
++}
++
+ }  // namespace
+ 
+ ContentSettingsManagerImpl::~ContentSettingsManagerImpl() = default;
+@@ -222,6 +241,17 @@ void ContentSettingsManagerImpl::OnContentBlocked(
+                                 type));
+ }
+ 
++void ContentSettingsManagerImpl::OnScriptNotLoaded(
++    const blink::LocalFrameToken& frame_token,
++    const GURL& script_url) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&OnScriptNotLoadedOnUI,
++                                content::GlobalRenderFrameHostToken(
++                                    render_process_id_, frame_token),
++                                script_url));
++}
++
+ ContentSettingsManagerImpl::ContentSettingsManagerImpl(
+     content::ChildProcessId render_process_id,
+     std::unique_ptr<Delegate> delegate,
+diff --git a/components/content_settings/browser/content_settings_manager_impl.h b/components/content_settings/browser/content_settings_manager_impl.h
+index 896aa0d..bd25679 100644
+--- a/components/content_settings/browser/content_settings_manager_impl.h
++++ b/components/content_settings/browser/content_settings_manager_impl.h
+@@ -85,6 +85,8 @@ class ContentSettingsManagerImpl
+                           base::OnceCallback<void(bool)> callback) override;
+   void OnContentBlocked(const blink::LocalFrameToken& frame_token,
+                         ContentSettingsType type) override;
++  void OnScriptNotLoaded(const blink::LocalFrameToken& frame_token,
++                         const GURL& script_url) override;
+ 
+  private:
+   ContentSettingsManagerImpl(content::ChildProcessId render_process_id,
+diff --git a/components/content_settings/browser/page_specific_content_settings.h b/components/content_settings/browser/page_specific_content_settings.h
+index 865cf73..0cdbe51 100644
+--- a/components/content_settings/browser/page_specific_content_settings.h
++++ b/components/content_settings/browser/page_specific_content_settings.h
+@@ -203,6 +203,12 @@ class PageSpecificContentSettings
+     virtual void UpdateRendererContentSettings(
+         content::NavigationHandle* navigation_handle,
+         blink::mojom::RendererContentSettings& settings) {}
++
++    // Sechromium: the external script at |script_url| was not fetched for
++    // the document in |render_frame_host| because the document may not run
++    // script. Reported by the renderer; only used for the browser UI.
++    virtual void OnScriptNotLoaded(content::RenderFrameHost* render_frame_host,
++                                   const GURL& script_url) {}
+   };
+ 
+   // Classes that want to be notified about site data events must implement
+diff --git a/components/content_settings/common/content_settings_manager.mojom b/components/content_settings/common/content_settings_manager.mojom
+index 3453a85..887bda9 100644
+--- a/components/content_settings/common/content_settings_manager.mojom
++++ b/components/content_settings/common/content_settings_manager.mojom
+@@ -9,6 +9,7 @@ import "components/content_settings/core/common/content_settings.mojom";
+ import "services/network/public/mojom/site_for_cookies.mojom";
+ import "third_party/blink/public/mojom/tokens/tokens.mojom";
+ import "url/mojom/origin.mojom";
++import "url/mojom/url.mojom";
+ 
+ // An interface to the content settings manager running in the browser process
+ // associated with a RenderFrameHost instance.
+@@ -55,4 +56,10 @@ interface ContentSettingsManager {
+   // user's content settings.
+   OnContentBlocked(blink.mojom.LocalFrameToken frame_token,
+                    ContentSettingsType type);
++
++  // Sechromium Script Blocker: the external script at |script_url| was not
++  // fetched for the document in |frame_token| because the document may not
++  // run script. Only used to list the script's origin in the browser UI.
++  OnScriptNotLoaded(blink.mojom.LocalFrameToken frame_token,
++                    url.mojom.Url script_url);
+ };
+diff --git a/components/content_settings/renderer/content_settings_agent_impl.cc b/components/content_settings/renderer/content_settings_agent_impl.cc
+index 81645b3..6150271 100644
+--- a/components/content_settings/renderer/content_settings_agent_impl.cc
++++ b/components/content_settings/renderer/content_settings_agent_impl.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
++#include "base/hash/hash.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "components/content_settings/core/common/content_settings.h"
+@@ -44,6 +45,12 @@ using blink::WebView;
+ 
+ namespace content_settings {
+ namespace {
++
++// The most script origins, and script URLs, that one document reports as
++// not fetched.
++constexpr size_t kMaxUnloadedScriptOrigins = 128;
++constexpr size_t kMaxUnloadedScripts = 512;
++
+ bool IsFrameWithOpaqueOrigin(WebFrame* frame) {
+   // Storage access is keyed off the top origin and the frame's origin.
+   // It will be denied any opaque origins so have this method to return early
+@@ -389,6 +396,27 @@ void ContentSettingsAgentImpl::DidNotAllowScript() {
+   DidBlockContentType(ContentSettingsType::JAVASCRIPT);
+ }
+ 
++void ContentSettingsAgentImpl::DidNotLoadScript(const blink::WebURL& url) {
++  // The full URL is sent because rules can match URL prefixes. Each URL is
++  // reported once; URLs are remembered by hash to bound the memory used.
++  GURL script_url = GURL(url).GetWithoutRef();
++  if (!script_url.SchemeIsHTTPOrHTTPS() ||
++      script_url.spec().size() > url::kMaxURLChars ||
++      unloaded_scripts_.size() >= kMaxUnloadedScripts) {
++    return;
++  }
++  url::Origin origin = url::Origin::Create(script_url);
++  if (origin.opaque() ||
++      (!unloaded_script_origins_.contains(origin) &&
++       unloaded_script_origins_.size() >= kMaxUnloadedScriptOrigins) ||
++      !unloaded_scripts_.insert(base::FastHash(script_url.spec())).second) {
++    return;
++  }
++  unloaded_script_origins_.insert(origin);
++  GetContentSettingsManager().OnScriptNotLoaded(
++      render_frame()->GetWebFrame()->GetLocalFrameToken(), script_url);
++}
++
+ void ContentSettingsAgentImpl::DidNotAllowImage() {
+   DidBlockContentType(ContentSettingsType::IMAGES);
+ }
+@@ -396,6 +424,8 @@ void ContentSettingsAgentImpl::DidNotAllowImage() {
+ void ContentSettingsAgentImpl::ClearBlockedContentSettings() {
+   content_blocked_.clear();
+   cached_storage_permissions_.clear();
++  unloaded_script_origins_.clear();
++  unloaded_scripts_.clear();
+ }
+ 
+ }  // namespace content_settings
+diff --git a/components/content_settings/renderer/content_settings_agent_impl.h b/components/content_settings/renderer/content_settings_agent_impl.h
+index 3ced460..5d2f944 100644
+--- a/components/content_settings/renderer/content_settings_agent_impl.h
++++ b/components/content_settings/renderer/content_settings_agent_impl.h
+@@ -80,6 +80,7 @@ class ContentSettingsAgentImpl
+   bool AllowWriteToClipboard() override;
+   void DidNotAllowImage() override;
+   void DidNotAllowScript() override;
++  void DidNotLoadScript(const blink::WebURL& url) override;
+   bool AllowRunningInsecureContent(bool allowed_per_settings,
+                                    const blink::WebURL& url) override;
+   bool ShouldAutoupgradeMixedContent() override;
+@@ -136,6 +137,12 @@ class ContentSettingsAgentImpl
+   // Stores if images, scripts, and plugins have actually been blocked.
+   base::flat_set<ContentSettingsType> content_blocked_;
+ 
++  // The origins, and the hashes of the URLs, of scripts that the current
++  // document did not fetch and that were reported to the browser (Sechromium
++  // Script Blocker).
++  base::flat_set<url::Origin> unloaded_script_origins_;
++  base::flat_set<size_t> unloaded_scripts_;
++
+   // Caches the result of AllowStorageAccess.
+   using StoragePermissionsKey = std::pair<url::Origin, StorageType>;
+ 
+diff --git a/components/content_settings/renderer/content_settings_agent_impl_browsertest.cc b/components/content_settings/renderer/content_settings_agent_impl_browsertest.cc
+index 2fae63c..614bd70 100644
+--- a/components/content_settings/renderer/content_settings_agent_impl_browsertest.cc
++++ b/components/content_settings/renderer/content_settings_agent_impl_browsertest.cc
+@@ -80,6 +80,8 @@ class MockContentSettingsManagerImpl : public mojom::ContentSettingsManager {
+     ++log_->on_content_blocked_count;
+     log_->on_content_blocked_type = type;
+   }
++  void OnScriptNotLoaded(const blink::LocalFrameToken& frame_token,
++                         const GURL& script_url) override {}
+ 
+  private:
+   raw_ptr<Log> log_;
+diff --git a/third_party/blink/public/platform/web_content_settings_client.h b/third_party/blink/public/platform/web_content_settings_client.h
+index 7d30fd5..f176cb3 100644
+--- a/third_party/blink/public/platform/web_content_settings_client.h
++++ b/third_party/blink/public/platform/web_content_settings_client.h
+@@ -61,6 +61,11 @@ class WebContentSettingsClient {
+   // were enabled.
+   virtual void DidNotAllowScript() {}
+ 
++  // Sechromium Script Blocker: notifies the client that the external script
++  // at |url| was not fetched because the frame's document may not run script.
++  // Nothing is loaded; the browser only lists the script's origin.
++  virtual void DidNotLoadScript(const WebURL& url) {}
++
+   // Notifies the client that the frame would have loaded an image if image were
+   // enabled.
+   virtual void DidNotAllowImage() {}
+diff --git a/third_party/blink/renderer/core/script/script_loader.cc b/third_party/blink/renderer/core/script/script_loader.cc
+index 39a0ecd..9511950 100644
+--- a/third_party/blink/renderer/core/script/script_loader.cc
++++ b/third_party/blink/renderer/core/script/script_loader.cc
+@@ -30,7 +30,10 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "services/network/public/mojom/fetch_api.mojom-shared.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/security_context/insecure_request_policy.h"
+ #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom-blink.h"
++#include "third_party/blink/public/platform/web_content_settings_client.h"
++#include "third_party/blink/public/platform/web_url.h"
+ #include "third_party/blink/renderer/bindings/core/v8/sanitize_script_errors.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -40,15 +43,18 @@
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/html/html_document.h"
+ #include "third_party/blink/renderer/core/html/parser/html_parser_idioms.h"
+ #include "third_party/blink/renderer/core/html_names.h"
+ #include "third_party/blink/renderer/core/inspector/console_message.h"
+ #include "third_party/blink/renderer/core/loader/document_loader.h"
+ #include "third_party/blink/renderer/core/loader/fetch_priority_attribute.h"
++#include "third_party/blink/renderer/core/loader/mixed_content_checker.h"
+ #include "third_party/blink/renderer/core/loader/modulescript/module_script_creation_params.h"
+ #include "third_party/blink/renderer/core/loader/modulescript/module_script_fetch_request.h"
+ #include "third_party/blink/renderer/core/loader/render_blocking_resource_manager.h"
++#include "third_party/blink/renderer/core/loader/subresource_filter.h"
+ #include "third_party/blink/renderer/core/loader/web_bundle/script_web_bundle.h"
+ #include "third_party/blink/renderer/core/scheduler/task_attribution_util.h"
+ #include "third_party/blink/renderer/core/script/cache_hint_attribute_value.h"
+@@ -461,6 +467,70 @@ ScriptRunner::DelayReasons DetermineDelayReasonsToWait(
+   return reasons;
+ }
+ 
++// Sechromium Script Blocker: the URL that a fetch of the script at |url| in
++// |window| would request, or a null URL if the fetch would be blocked as mixed
++// content.
++KURL ScriptFetchUrl(LocalDOMWindow& window,
++                    LocalFrame& frame,
++                    const KURL& url) {
++  if (!url.ProtocolIs("http") ||
++      SecurityOrigin::Create(url)->IsPotentiallyTrustworthy()) {
++    return url;
++  }
++  // upgrade-insecure-requests fetches insecure subresources over https.
++  if ((window.GetSecurityContext().GetInsecureRequestPolicy() &
++       mojom::blink::InsecureRequestPolicy::kUpgradeInsecureRequests) !=
++      mojom::blink::InsecureRequestPolicy::kLeaveInsecureRequestsAlone) {
++    KURL upgraded = url;
++    upgraded.SetProtocol("https");
++    if (upgraded.Port() == 80) {
++      upgraded.SetPort(443);
++    }
++    return upgraded;
++  }
++  if (!MixedContentChecker::IsMixedContent(
++          frame.Tree().Top().GetSecurityContext()->GetSecurityOrigin(), url) &&
++      !MixedContentChecker::IsMixedContent(window.GetSecurityOrigin(), url)) {
++    return url;
++  }
++  // An insecure script in a secure page loads only if the user allowed
++  // insecure content.
++  Settings* settings = frame.GetSettings();
++  bool allowed = settings && settings->GetAllowRunningOfInsecureContent();
++  if (WebContentSettingsClient* client = frame.GetContentSettingsClient()) {
++    allowed = client->AllowRunningInsecureContent(allowed, WebURL(url));
++  }
++  return allowed ? url : KURL();
++}
++
++// Sechromium Script Blocker: tells the browser about an external script that
++// is not fetched because the document of |window| may not run script, so that
++// the script's origin is listed in the browser UI. Nothing is loaded.
++void ReportScriptNotLoaded(LocalDOMWindow& window, const KURL& src_url) {
++  LocalFrame* frame = window.GetFrame();
++  // Sandboxed documents cannot run script whatever the browser allows.
++  if (!frame || frame->ScriptEnabled() ||
++      window.IsSandboxed(network::mojom::blink::WebSandboxFlags::kScripts) ||
++      !src_url.IsValid() || !src_url.ProtocolIsInHttpFamily()) {
++    return;
++  }
++  const KURL url = ScriptFetchUrl(window, *frame, src_url);
++  if (url.IsNull()) {
++    return;
++  }
++  // Scripts that the ad blocker rejects would not be loaded either way.
++  DocumentLoader* loader = window.document()->Loader();
++  SubresourceFilter* filter = loader ? loader->GetSubresourceFilter() : nullptr;
++  if (filter &&
++      !filter->AllowLoad(url, network::mojom::RequestDestination::kScript,
++                         ReportingDisposition::kSuppressReporting)) {
++    return;
++  }
++  if (WebContentSettingsClient* client = frame->GetContentSettingsClient()) {
++    client->DidNotLoadScript(WebURL(url));
++  }
++}
++
+ }  // namespace
+ 
+ ScriptLoader::ScriptTypeAtPrepare ScriptLoader::GetScriptTypeAtPrepare(
+@@ -621,6 +691,20 @@ PendingScript* ScriptLoader::PrepareScript(
+     return nullptr;
+   }
+   if (!context_window->CanExecuteScripts(kAboutToExecuteScript)) {
++    // Sechromium Script Blocker: the browser lists the origin of an external
++    // classic or module script that is skipped here.
++    if (element_->HasSourceAttribute() &&
++        (GetScriptType() == ScriptTypeAtPrepare::kClassic ||
++         GetScriptType() == ScriptTypeAtPrepare::kModule) &&
++        !BlockForNoModule(GetScriptType(),
++                          element_->NomoduleAttributeValue())) {
++      const String src_value = element_->SourceAttributeValue();
++      StringView src = StripLeadingAndTrailingHtmlSpaces(src_value);
++      if (!src.empty()) {
++        ReportScriptNotLoaded(*context_window,
++                              element_document.CompleteURL(src));
++      }
++    }
+     return nullptr;
+   }
+ 
