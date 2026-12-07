@@ -414,10 +414,10 @@ index 0000000..0eec245
 +#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
 diff --git a/chrome/browser/sechromium/script_blocker/policy.cc b/chrome/browser/sechromium/script_blocker/policy.cc
 new file mode 100644
-index 0000000..ac315b1
+index 0000000..199f4d8
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/policy.cc
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,424 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -761,9 +761,16 @@ index 0000000..ac315b1
 +    }
 +    SiteRule rule;
 +    rule.level = TrustLevel::kCustom;
-+    // Outside of |context_key| the site keeps what it had so far.
-+    bool unused;
-+    const SiteRule* existing = FindRule(key, &unused);
++    // Outside of |context_key| the site keeps what it had so far. A
++    // permanent rule is based on the permanent rule only, so that a
++    // temporary grant does not become permanent.
++    const SiteRule* existing = nullptr;
++    if (temporary) {
++      bool unused;
++      existing = FindRule(key, &unused);
++    } else if (it != target.end()) {
++      existing = &it->second;
++    }
 +    rule.capabilities = existing
 +                            ? (existing->level == TrustLevel::kCustom
 +                                   ? existing->capabilities
