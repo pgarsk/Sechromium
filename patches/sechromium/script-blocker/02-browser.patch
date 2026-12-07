@@ -414,10 +414,10 @@ index 0000000..0eec245
 +#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
 diff --git a/chrome/browser/sechromium/script_blocker/policy.cc b/chrome/browser/sechromium/script_blocker/policy.cc
 new file mode 100644
-index 0000000..8baa472
+index 0000000..4f6c567
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/policy.cc
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,543 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -518,7 +518,9 @@ index 0000000..8baa472
 +
 +// What the custom |rule| gives under a top-level site whose most specific
 +// contextual key is |context_key|: its override for |context_key| or for the
-+// nearest broader key, or its capabilities outside of any context.
++// nearest broader key, or its capabilities outside of any context. A plain
++// domain key is resolved for http top-level sites; under https ones its
++// HTTPS-only twin comes first.
 +CapabilitySet ContextualCapabilities(const SiteRule& rule,
 +                                     const std::string& context_key) {
 +  std::vector<std::string> candidates =
@@ -897,6 +899,15 @@ index 0000000..8baa472
 +    result.capabilities &= rule.capabilities;
 +    for (const auto& [context_key, unused] : rule.contextual) {
 +      result.contextual.emplace(context_key, kAllCapabilities);
++      // A plain domain key also applies under https top-level sites, where
++      // other broader keys follow it; its HTTPS-only twin, which comes first
++      // there, takes those into account.
++      if (context_key.find("://") == std::string::npos &&
++          !context_key.starts_with(kSecureKeyPrefix) &&
++          !IsSchemeKey(context_key)) {
++        result.contextual.emplace(base::StrCat({kSecureKeyPrefix, context_key}),
++                                  kAllCapabilities);
++      }
 +    }
 +  }
 +  for (auto& [context_key, capabilities] : result.contextual) {
