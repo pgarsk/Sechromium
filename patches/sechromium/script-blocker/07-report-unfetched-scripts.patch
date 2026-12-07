@@ -133,7 +133,7 @@ index 534653d..76d9dc1 100644
      <string name="script_blocker_trust_page">Trust this page temporarily</string>
      <string name="script_blocker_revoke_temporary">Revoke temporary permissions</string>
 diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
-index 56cad18..625baec 100644
+index 56cad18..889ed3f 100644
 --- a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
 +++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
 @@ -35,6 +35,9 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
@@ -150,7 +150,7 @@ index 56cad18..625baec 100644
      private static final int CHOICE_TRUSTED = 2;
      private static final int CHOICE_UNTRUSTED = 3;
      private static final int CHOICE_CUSTOM = 4;
-+    // Shown, not chosen: the row's http and https origins are decided differently.
++    // Shown, not chosen: the row's origins, or its two keys, are decided differently.
 +    private static final int CHOICE_MIXED = 5;
  
      private final Context mContext;
@@ -350,7 +350,7 @@ index 56cad18..625baec 100644
                          : new boolean[] {temporary};
          Capabilities.showDialog(
                  mContext,
-@@ -428,15 +462,26 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -428,15 +462,33 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
                  (chosen, options) -> {
                      boolean temp = options[0];
                      boolean contextual = offerContext && options[1];
@@ -368,9 +368,16 @@ index 56cad18..625baec 100644
 -                                    profile(), key, contextKey, -1, temp);
 +                                    profile(), target, topKey, chosen, temp);
 +                        } else {
++                            // The choice applies on this page too: drop the override that
++                            // applies here and one for this site that a temporary rule
++                            // may hide.
 +                            if (!targetContextKey.isEmpty()) {
 +                                ScriptBlockerBridge.setContextualRule(
 +                                        profile(), target, targetContextKey, -1, temp);
++                            }
++                            if (!topKey.isEmpty() && !topKey.equals(targetContextKey)) {
++                                ScriptBlockerBridge.setContextualRule(
++                                        profile(), target, topKey, -1, temp);
 +                            }
 +                            ScriptBlockerBridge.setRule(
 +                                    profile(),
