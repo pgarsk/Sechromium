@@ -414,16 +414,17 @@ index 0000000..0eec245
 +#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
 diff --git a/chrome/browser/sechromium/script_blocker/policy.cc b/chrome/browser/sechromium/script_blocker/policy.cc
 new file mode 100644
-index 0000000..f5a0282
+index 0000000..8baa472
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/policy.cc
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,532 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "chrome/browser/sechromium/script_blocker/policy.h"
 +
++#include <algorithm>
 +#include <utility>
 +
 +#include "base/strings/strcat.h"
@@ -498,6 +499,42 @@ index 0000000..f5a0282
 +  }
 +  url::Origin origin = url::Origin::Create(url);
 +  return origin.opaque() ? std::string() : origin.Serialize();
++}
++
++// A URL that |key| matches; invalid for a scheme key.
++GURL UrlForKey(std::string_view key) {
++  if (key.find("://") != std::string_view::npos) {
++    return GURL(key);
++  }
++  if (key.starts_with(kSecureKeyPrefix)) {
++    return GURL(
++        base::StrCat({"https://", key.substr(kSecureKeyPrefix.size()), "/"}));
++  }
++  if (IsSchemeKey(key)) {
++    return GURL();
++  }
++  return GURL(base::StrCat({"http://", key, "/"}));
++}
++
++// What the custom |rule| gives under a top-level site whose most specific
++// contextual key is |context_key|: its override for |context_key| or for the
++// nearest broader key, or its capabilities outside of any context.
++CapabilitySet ContextualCapabilities(const SiteRule& rule,
++                                     const std::string& context_key) {
++  std::vector<std::string> candidates =
++      CandidateKeysForUrl(UrlForKey(context_key));
++  auto it = std::ranges::find(candidates, context_key);
++  if (it == candidates.end()) {
++    auto found = rule.contextual.find(context_key);
++    return found != rule.contextual.end() ? found->second : rule.capabilities;
++  }
++  for (; it != candidates.end(); ++it) {
++    if (auto found = rule.contextual.find(*it);
++        found != rule.contextual.end()) {
++      return found->second;
++    }
++  }
++  return rule.capabilities;
 +}
 +
 +}  // namespace
@@ -808,14 +845,11 @@ index 0000000..f5a0282
 +  // broader rules decide for them.
 +  std::vector<GURL> urls;
 +  bool domain_key = key.find("://") == std::string_view::npos;
-+  if (!domain_key) {
-+    urls.emplace_back(key);
-+  } else if (key.starts_with(kSecureKeyPrefix)) {
-+    urls.emplace_back(
-+        base::StrCat({"https://", key.substr(kSecureKeyPrefix.size()), "/"}));
-+  } else if (!IsSchemeKey(key)) {
++  if (domain_key && !key.starts_with(kSecureKeyPrefix) && !IsSchemeKey(key)) {
 +    urls.emplace_back(base::StrCat({"http://", key, "/"}));
 +    urls.emplace_back(base::StrCat({"https://", key, "/"}));
++  } else {
++    urls.push_back(UrlForKey(key));
 +  }
 +
 +  Policy broader;
@@ -836,10 +870,7 @@ index 0000000..f5a0282
 +    copy_broader(temporary_sites, broader.temporary_sites);
 +  }
 +
-+  SiteRule result;
-+  result.level = TrustLevel::kCustom;
-+  result.capabilities = default_capabilities;
-+  bool first = true;
++  std::vector<SiteRule> inherited;
 +  for (const GURL& url : urls) {
 +    if (!url.is_valid()) {
 +      continue;
@@ -847,21 +878,30 @@ index 0000000..f5a0282
 +    std::string rule_key;
 +    bool temporary;
 +    const SiteRule* rule = broader.MatchRule(url, &rule_key, &temporary);
-+    SiteRule inherited;
++    SiteRule& entry = inherited.emplace_back();
 +    if (rule && rule->level == TrustLevel::kCustom) {
-+      inherited = *rule;
++      entry = *rule;
 +    } else {
-+      inherited.capabilities =
++      entry.capabilities =
 +          rule ? PresetCapabilities(rule->level) : default_capabilities;
 +    }
-+    if (first) {
-+      result.capabilities = inherited.capabilities;
-+      result.contextual = std::move(inherited.contextual);
-+      first = false;
-+    } else if (inherited.capabilities != result.capabilities ||
-+               inherited.contextual != result.contextual) {
-+      result.capabilities &= inherited.capabilities;
-+      result.contextual.clear();
++  }
++
++  // With differing inheritance, the result gives in each context only what
++  // every inherited rule gives there.
++  SiteRule result;
++  result.level = TrustLevel::kCustom;
++  result.capabilities =
++      inherited.empty() ? default_capabilities : kAllCapabilities;
++  for (const SiteRule& rule : inherited) {
++    result.capabilities &= rule.capabilities;
++    for (const auto& [context_key, unused] : rule.contextual) {
++      result.contextual.emplace(context_key, kAllCapabilities);
++    }
++  }
++  for (auto& [context_key, capabilities] : result.contextual) {
++    for (const SiteRule& rule : inherited) {
++      capabilities &= ContextualCapabilities(rule, context_key);
 +    }
 +  }
 +  return result;
@@ -912,7 +952,7 @@ index 0000000..f5a0282
 +}  // namespace script_blocker
 diff --git a/chrome/browser/sechromium/script_blocker/policy.h b/chrome/browser/sechromium/script_blocker/policy.h
 new file mode 100644
-index 0000000..5847679
+index 0000000..9794e68
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/policy.h
 @@ -0,0 +1,164 @@
@@ -1057,8 +1097,8 @@ index 0000000..5847679
 +  // What rules broader than |key| give the sites under |key|, as a custom
 +  // rule, with or without temporary rules. Rules for single origins or URL
 +  // prefixes are narrower than a domain key and do not count. A plain domain
-+  // key covers http and https; if they inherit differently, the result only
-+  // has the capabilities both have.
++  // key covers http and https; if they inherit differently, the result gives
++  // in every context only what both give there.
 +  SiteRule InheritedRule(std::string_view key, bool include_temporary) const;
 +
 +  // Serializes the permanent part in the policy file format:

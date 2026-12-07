@@ -133,7 +133,7 @@ index 534653d..76d9dc1 100644
      <string name="script_blocker_trust_page">Trust this page temporarily</string>
      <string name="script_blocker_revoke_temporary">Revoke temporary permissions</string>
 diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
-index 56cad18..889ed3f 100644
+index 56cad18..20069e7 100644
 --- a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
 +++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
 @@ -35,6 +35,9 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
@@ -155,7 +155,30 @@ index 56cad18..889ed3f 100644
  
      private final Context mContext;
      private final Tab mTab;
-@@ -223,6 +228,9 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -57,6 +62,8 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+     private final int mPadding;
+     private final BottomSheetObserver mSheetObserver;
+     private boolean mChanged;
++    // The contextual keys that can apply under the current page.
++    private final List<String> mTopContextKeys = new ArrayList<>();
+     private boolean mClosed;
+ 
+     ScriptBlockerSheetContent(
+@@ -180,6 +187,13 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+         }
+ 
+         String topKey = state.optString("topKey");
++        mTopContextKeys.clear();
++        JSONArray topContextKeys = state.optJSONArray("topContextKeys");
++        if (topContextKeys != null) {
++            for (int i = 0; i < topContextKeys.length(); i++) {
++                mTopContextKeys.add(topContextKeys.optString(i));
++            }
++        }
+         String topDomain = state.optString("topDomain");
+         JSONArray rows = state.optJSONArray("rows");
+         if (rows == null || rows.length() == 0) {
+@@ -223,6 +237,9 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
      private void addRow(JSONObject row, String topKey, String topDomain) {
          String domain = row.optString("domain");
          String key = row.optString("key");
@@ -165,7 +188,7 @@ index 56cad18..889ed3f 100644
          int level = row.optInt("level");
          boolean temporary = row.optBoolean("temporary");
          boolean autoTrusted = row.optBoolean("autoTrusted");
-@@ -272,13 +280,15 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -272,13 +289,15 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
                                  R.string.script_blocker_status_blocked,
                                  Capabilities.describe(mContext, blocked, ""))
                          : mContext.getString(R.string.script_blocker_status_nothing_blocked));
@@ -183,7 +206,7 @@ index 56cad18..889ed3f 100644
              status.append(" · ")
                      .append(
                              mContext.getString(
-@@ -287,20 +297,18 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -287,20 +306,18 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
          addText(info, status, 13, false);
  
          Spinner spinner = new Spinner(mContext);
@@ -213,7 +236,7 @@ index 56cad18..889ed3f 100644
          spinner.setSelection(current, false);
          spinner.setContentDescription(domain);
          spinner.setOnItemSelectedListener(
-@@ -312,13 +320,15 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -312,13 +329,15 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
                          applyChoice(
                                  position,
                                  key,
@@ -230,7 +253,7 @@ index 56cad18..889ed3f 100644
                      }
  
                      @Override
-@@ -326,7 +336,7 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -326,7 +345,7 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
                  });
          actions.addView(spinner);
  
@@ -239,7 +262,7 @@ index 56cad18..889ed3f 100644
              Button edit = new Button(mContext);
              edit.setText(R.string.script_blocker_edit_custom);
              edit.setAllCaps(false);
-@@ -334,17 +344,30 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -334,17 +353,30 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
                      v ->
                              editCustom(
                                      key,
@@ -271,7 +294,7 @@ index 56cad18..889ed3f 100644
      private static int currentChoice(int level, boolean temporary, boolean autoTrusted) {
          if (autoTrusted) return CHOICE_DEFAULT;
          switch (level) {
-@@ -362,33 +385,40 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -362,33 +394,40 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
      private void applyChoice(
              int choice,
              String key,
@@ -322,7 +345,7 @@ index 56cad18..889ed3f 100644
                  return;
              default:
                  return;
-@@ -399,13 +429,15 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -399,13 +438,15 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
  
      private void editCustom(
              String key,
@@ -339,7 +362,7 @@ index 56cad18..889ed3f 100644
          boolean offerContext = !isTop && !topKey.isEmpty();
          String temporaryLabel = mContext.getString(R.string.script_blocker_custom_temporary);
          String[] labels =
-@@ -417,7 +449,9 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -417,7 +458,9 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
                          : new String[] {temporaryLabel};
          boolean[] values =
                  offerContext
@@ -350,7 +373,7 @@ index 56cad18..889ed3f 100644
                          : new boolean[] {temporary};
          Capabilities.showDialog(
                  mContext,
-@@ -428,15 +462,33 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+@@ -428,15 +471,33 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
                  (chosen, options) -> {
                      boolean temp = options[0];
                      boolean contextual = offerContext && options[1];
@@ -368,16 +391,16 @@ index 56cad18..889ed3f 100644
 -                                    profile(), key, contextKey, -1, temp);
 +                                    profile(), target, topKey, chosen, temp);
 +                        } else {
-+                            // The choice applies on this page too: drop the override that
-+                            // applies here and one for this site that a temporary rule
-+                            // may hide.
-+                            if (!targetContextKey.isEmpty()) {
-+                                ScriptBlockerBridge.setContextualRule(
-+                                        profile(), target, targetContextKey, -1, temp);
++                            // The choice applies on this page too: drop every override
++                            // that can apply here, also one that a temporary rule hides.
++                            List<String> contextKeys = new ArrayList<>(mTopContextKeys);
++                            if (!targetContextKey.isEmpty()
++                                    && !contextKeys.contains(targetContextKey)) {
++                                contextKeys.add(targetContextKey);
 +                            }
-+                            if (!topKey.isEmpty() && !topKey.equals(targetContextKey)) {
++                            for (String clearKey : contextKeys) {
 +                                ScriptBlockerBridge.setContextualRule(
-+                                        profile(), target, topKey, -1, temp);
++                                        profile(), target, clearKey, -1, temp);
 +                            }
 +                            ScriptBlockerBridge.setRule(
 +                                    profile(),
@@ -392,7 +415,7 @@ index 56cad18..889ed3f 100644
                      mChanged = true;
                      render();
 diff --git a/chrome/browser/sechromium/android/script_blocker_bridge.cc b/chrome/browser/sechromium/android/script_blocker_bridge.cc
-index 04d47e8..95dc54a 100644
+index 04d47e8..8eef656 100644
 --- a/chrome/browser/sechromium/android/script_blocker_bridge.cc
 +++ b/chrome/browser/sechromium/android/script_blocker_bridge.cc
 @@ -2,14 +2,17 @@
@@ -684,7 +707,20 @@ index 04d47e8..95dc54a 100644
  std::string ToJson(const base::DictValue& dict) {
    return base::WriteJson(dict).value_or("{}");
  }
-@@ -177,23 +341,25 @@ static std::string JNI_ScriptBlockerBridge_GetPageState(
+@@ -170,35 +334,44 @@ static std::string JNI_ScriptBlockerBridge_GetPageState(
+       script_blocker::GetPageState(web_contents, *service);
+   const script_blocker::Policy& policy = service->policy();
+   std::string top_key;
++  // The contextual keys that can apply under this page.
++  base::ListValue top_context_keys;
+   if (state.top_url.SchemeIsHTTPOrHTTPS()) {
+     top_key = script_blocker::DomainKeyForUrl(
+         state.top_url, script_blocker::IsSecureScheme(state.top_url));
++    for (std::string& key :
++         script_blocker::CandidateKeysForUrl(state.top_url)) {
++      top_context_keys.Append(std::move(key));
++    }
+   }
  
    base::ListValue rows;
    for (const script_blocker::SiteRow& row : state.rows) {
@@ -727,7 +763,13 @@ index 04d47e8..95dc54a 100644
    }
    return script_blocker::ToJson(
        base::DictValue()
-@@ -214,12 +380,56 @@ static void JNI_ScriptBlockerBridge_TrustPageTemporarily(
+           .Set("enforced", policy.enforced)
+           .Set("topKey", top_key)
++          .Set("topContextKeys", std::move(top_context_keys))
+           .Set("topDomain", script_blocker::DomainKeyForUrl(
+                                 state.top_url, /*secure_only=*/false))
+           .Set("rows", std::move(rows)));
+@@ -214,12 +387,56 @@ static void JNI_ScriptBlockerBridge_TrustPageTemporarily(
    script_blocker::PageState state =
        script_blocker::GetPageState(web_contents, *service);
    for (const script_blocker::SiteRow& row : state.rows) {
