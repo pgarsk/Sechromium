@@ -414,10 +414,10 @@ index 0000000..0eec245
 +#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
 diff --git a/chrome/browser/sechromium/script_blocker/policy.cc b/chrome/browser/sechromium/script_blocker/policy.cc
 new file mode 100644
-index 0000000..f0598e2
+index 0000000..ac315b1
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/policy.cc
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,417 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -773,6 +773,11 @@ index 0000000..f0598e2
 +  }
 +  if (capabilities) {
 +    it->second.contextual[context_key] = *capabilities & kAllCapabilities;
++    // As with SetRule(): a permanent change replaces a temporary rule, which
++    // would otherwise shadow it.
++    if (!temporary) {
++      temporary_sites.erase(key);
++    }
 +  } else {
 +    it->second.contextual.erase(context_key);
 +  }
@@ -1856,10 +1861,10 @@ index 0000000..095b977
 +#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_PAGE_DATA_H_
 diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_service.cc b/chrome/browser/sechromium/script_blocker/script_blocker_service.cc
 new file mode 100644
-index 0000000..73ca31d
+index 0000000..8edd99b
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/script_blocker_service.cc
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,263 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2004,6 +2009,9 @@ index 0000000..73ca31d
 +      own_temporary_sites_ = std::move(own.temporary_sites);
 +      OnParentChanged();
 +      return;
++    }
++    if (capabilities) {
++      own_temporary_sites_.erase(key);
 +    }
 +    parent_->SetContextualRule(key, context_key, capabilities, false);
 +    return;
