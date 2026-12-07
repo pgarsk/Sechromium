@@ -51,17 +51,16 @@
 # gets the same change, so one choice applies to the whole row. A row with
 # https origins only is edited under the key that decides for it (for a domain
 # without rules its HTTPS-only key); if that is the HTTPS-only rule, an
-# existing plain rule of the domain gets the same change. If the two keys of a
-# row (or its http and https origins) are decided differently, the row says
-# so ("Mixed") instead of showing the decision of one scheme.
+# existing plain rule of the domain gets the same change. If the origins of a
+# row, or its two keys, are decided differently, the row says so ("Mixed")
+# instead of showing the decision of one of them.
 #
 # "Trust page temporarily" trusts every listed site that has no rule, so it
 # now also covers the script sites of blocked pages that were missing before.
-# Existing rules, such as an HTTPS-only rule, are left as they are: if a rule
-# decides for the http origins of a row only, its https origins are trusted
-# under the HTTPS-only key, and if a rule for the whole https scheme decides
-# for its https origins, its http origins are trusted one by one (origin
-# keys).
+# Existing rules stay in force: the row's key is used only if it takes
+# precedence over no rule that decides for another origin of the row (e.g. a
+# rule for a whole scheme); otherwise the HTTPS-only key is used where that
+# holds, and else each origin is trusted on its own (origin keys).
 #
 # Not covered: scripts that a blocked script would load (they appear once the
 # parent script runs), static imports of module scripts, and scripts loaded
@@ -386,11 +385,14 @@ index 56cad18..625baec 100644
                      mChanged = true;
                      render();
 diff --git a/chrome/browser/sechromium/android/script_blocker_bridge.cc b/chrome/browser/sechromium/android/script_blocker_bridge.cc
-index 04d47e8..1f69808 100644
+index 04d47e8..95dc54a 100644
 --- a/chrome/browser/sechromium/android/script_blocker_bridge.cc
 +++ b/chrome/browser/sechromium/android/script_blocker_bridge.cc
-@@ -4,12 +4,14 @@
+@@ -2,14 +2,17 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
  
++#include <algorithm>
  #include <map>
  #include <string>
 +#include <string_view>
@@ -404,7 +406,7 @@ index 04d47e8..1f69808 100644
  #include "base/values.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
-@@ -19,6 +21,7 @@
+@@ -19,6 +22,7 @@
  #include "content/public/browser/web_contents.h"
  #include "url/gurl.h"
  #include "url/origin.h"
@@ -412,7 +414,7 @@ index 04d47e8..1f69808 100644
  
  // Must come after all headers that specialize FromJniType() / ToJniType().
  #include "chrome/browser/sechromium/android/jni_headers/ScriptBlockerBridge_jni.h"
-@@ -27,16 +30,131 @@ namespace script_blocker {
+@@ -27,16 +31,156 @@ namespace script_blocker {
  
  namespace {
  
@@ -453,8 +455,8 @@ index 04d47e8..1f69808 100644
    GURL url;
 +  GURL secure_url;
 +  GURL insecure_url;
-+  // All http origins of the row.
-+  std::vector<GURL> insecure_urls;
++  // All origins of the row.
++  std::vector<GURL> urls;
    bool is_top = false;
    CapabilitySet blocked = 0;
    CapabilitySet allowed = 0;
@@ -465,11 +467,6 @@ index 04d47e8..1f69808 100644
 +  // The evaluation shown for the row: that of its http origins if it has
 +  // any.
 +  Evaluation evaluation;
-+  // True if the row has https origins and no rule decides for them.
-+  bool secure_default = false;
-+  // True if a rule for the whole https scheme decides for the row's https
-+  // origins: a change under `key` would override it.
-+  bool secure_scheme_rule = false;
 +  // The key a change from the sheet is written to.
 +  std::string key;
 +  // The other rule of the row's domain, if there is one: the HTTPS-only rule
@@ -481,7 +478,8 @@ index 04d47e8..1f69808 100644
 +  std::string extra_context_key;
 +  // The capabilities all origins of the row have.
 +  CapabilitySet capabilities = 0;
-+  // True if the row's http and https origins are decided differently.
++  // True if the origins of the row, or its two keys, are decided
++  // differently.
 +  bool mixed = false;
 +  // True if a custom rule decides for some of the row's origins.
 +  bool custom = false;
@@ -497,56 +495,85 @@ index 04d47e8..1f69808 100644
 +                   const ScriptBlockerService& service,
 +                   const GURL& top_url) {
 +  RowEdit edit;
-+  std::string secure_key = base::StrCat({kSecureKeyPrefix, row.domain});
-+  if (row.origin_key || !row.insecure_url.is_valid()) {
-+    edit.evaluation = service.Evaluate(row.url, top_url);
-+    edit.key = EditKey(edit.evaluation, row.url);
-+    edit.capabilities = edit.evaluation.capabilities;
-+    edit.custom = edit.evaluation.level == TrustLevel::kCustom;
-+    if (!row.origin_key && edit.key == secure_key) {
-+      Evaluation plain =
-+          service.Evaluate(WithScheme(row.url, url::kHttpScheme), top_url);
-+      if (plain.key == row.domain) {
-+        edit.extra_key = row.domain;
-+        edit.extra_context_key = plain.context_key;
-+        edit.mixed = !SameDecision(edit.evaluation, plain);
-+        edit.custom |= plain.level == TrustLevel::kCustom;
-+      }
-+    }
-+    edit.secure_default = edit.evaluation.level == TrustLevel::kDefault;
-+    return edit;
-+  }
-+  // The row lists http origins: it is changed under the plain domain key,
-+  // which covers both schemes.
-+  edit.evaluation = service.Evaluate(row.insecure_url, top_url);
-+  edit.key = row.domain;
++  bool http_row = !row.origin_key && row.insecure_url.is_valid();
++  edit.evaluation =
++      service.Evaluate(http_row ? row.insecure_url : row.url, top_url);
 +  edit.capabilities = edit.evaluation.capabilities;
 +  edit.custom = edit.evaluation.level == TrustLevel::kCustom;
-+  Evaluation secure =
-+      service.Evaluate(row.secure_url.is_valid()
-+                           ? row.secure_url
-+                           : WithScheme(row.insecure_url, url::kHttpsScheme),
-+                       top_url);
-+  if (secure.key == secure_key) {
++  for (const GURL& url : row.urls) {
++    Evaluation evaluation = service.Evaluate(url, top_url);
++    edit.capabilities &= evaluation.capabilities;
++    edit.custom |= evaluation.level == TrustLevel::kCustom;
++    edit.mixed |= !SameDecision(edit.evaluation, evaluation);
++  }
++  if (row.origin_key) {
++    edit.key = EditKey(edit.evaluation, row.url);
++    return edit;
++  }
++
++  // The other key of the row's domain gets the same change if it has a rule.
++  std::string secure_key = base::StrCat({kSecureKeyPrefix, row.domain});
++  Evaluation other;
++  if (http_row) {
++    // Changed under the plain domain key, which covers both schemes. An
++    // HTTPS-only rule of the domain still decides for https.
++    edit.key = row.domain;
++    other = service.Evaluate(row.secure_url.is_valid()
++                                 ? row.secure_url
++                                 : WithScheme(row.url, url::kHttpsScheme),
++                             top_url);
++    if (other.key != secure_key) {
++      return edit;
++    }
 +    edit.extra_key = std::move(secure_key);
-+    edit.extra_context_key = secure.context_key;
++  } else {
++    // Only https origins: changed under the key that decides for them. If
++    // that is the HTTPS-only rule, a plain rule of the domain decides for
++    // http.
++    edit.key = EditKey(edit.evaluation, row.url);
++    if (edit.key != secure_key) {
++      return edit;
++    }
++    other = service.Evaluate(WithScheme(row.url, url::kHttpScheme), top_url);
++    if (other.key != row.domain) {
++      return edit;
++    }
++    edit.extra_key = row.domain;
 +  }
-+  edit.secure_scheme_rule = secure.key.ends_with(':');
-+  if (row.secure_url.is_valid() || !edit.extra_key.empty()) {
-+    edit.mixed = !SameDecision(edit.evaluation, secure);
-+    edit.custom |= secure.level == TrustLevel::kCustom;
-+  }
-+  if (row.secure_url.is_valid()) {
-+    edit.capabilities &= secure.capabilities;
-+    edit.secure_default = secure.level == TrustLevel::kDefault;
-+  }
++  edit.extra_context_key = other.context_key;
++  edit.mixed |= !SameDecision(edit.evaluation, other);
++  edit.custom |= other.level == TrustLevel::kCustom;
 +  return edit;
++}
++
++// Whether a rule under `key` would take precedence over the rule under
++// `rule_key` for a URL that both match.
++bool TakesPrecedence(std::string_view key, std::string_view rule_key) {
++  if (rule_key.ends_with(':')) {
++    return true;  // A rule for a whole scheme.
++  }
++  if (rule_key.find(url::kStandardSchemeSeparator) != std::string_view::npos) {
++    return false;  // A rule for an origin or a URL prefix.
++  }
++  bool secure = key.starts_with(kSecureKeyPrefix);
++  bool rule_secure = rule_key.starts_with(kSecureKeyPrefix);
++  if (secure) {
++    key.remove_prefix(kSecureKeyPrefix.size());
++  }
++  if (rule_secure) {
++    rule_key.remove_prefix(kSecureKeyPrefix.size());
++  }
++  if (key != rule_key) {
++    // Domain keys of one host: the longer one is the more specific one.
++    return key.size() > rule_key.size();
++  }
++  return secure && !rule_secure;
 +}
 +
  struct PageState {
    GURL top_url;
    std::vector<SiteRow> rows;
-@@ -44,23 +162,56 @@ struct PageState {
+@@ -44,23 +188,54 @@ struct PageState {
  
  void AddOrigin(PageState& state,
                 std::map<std::string, size_t>& index,
@@ -601,13 +628,11 @@ index 04d47e8..1f69808 100644
 +  if (!scheme_url.is_valid()) {
 +    scheme_url = url;
 +  }
-+  if (!IsSecureScheme(url)) {
-+    row.insecure_urls.push_back(url);
-+  }
++  row.urls.push_back(url);
    row.blocked |= blocked;
    row.allowed |= allowed;
  }
-@@ -77,14 +228,14 @@ PageState GetPageState(content::WebContents* web_contents,
+@@ -77,14 +252,14 @@ PageState GetPageState(content::WebContents* web_contents,
          HasCapability(service.GetCapabilities(state.top_url, state.top_url),
                        Capability::kScript);
      CapabilitySet bit = CapabilityBit(Capability::kScript);
@@ -626,7 +651,7 @@ index 04d47e8..1f69808 100644
      }
    }
    return state;
-@@ -94,24 +245,13 @@ int CountBlocked(const PageState& state, const ScriptBlockerService& service) {
+@@ -94,24 +269,13 @@ int CountBlocked(const PageState& state, const ScriptBlockerService& service) {
    int count = 0;
    for (const SiteRow& row : state.rows) {
      // A site that was allowed since the page loaded is not counted.
@@ -652,7 +677,7 @@ index 04d47e8..1f69808 100644
  std::string ToJson(const base::DictValue& dict) {
    return base::WriteJson(dict).value_or("{}");
  }
-@@ -177,23 +317,25 @@ static std::string JNI_ScriptBlockerBridge_GetPageState(
+@@ -177,23 +341,25 @@ static std::string JNI_ScriptBlockerBridge_GetPageState(
  
    base::ListValue rows;
    for (const script_blocker::SiteRow& row : state.rows) {
@@ -695,37 +720,64 @@ index 04d47e8..1f69808 100644
    }
    return script_blocker::ToJson(
        base::DictValue()
-@@ -214,12 +356,28 @@ static void JNI_ScriptBlockerBridge_TrustPageTemporarily(
+@@ -214,12 +380,56 @@ static void JNI_ScriptBlockerBridge_TrustPageTemporarily(
    script_blocker::PageState state =
        script_blocker::GetPageState(web_contents, *service);
    for (const script_blocker::SiteRow& row : state.rows) {
 -    Evaluation evaluation = service->Evaluate(row.url, state.top_url);
 -    if (evaluation.level != TrustLevel::kDefault) {
--      continue;
 +    script_blocker::RowEdit edit =
 +        script_blocker::GetRowEdit(row, *service, state.top_url);
-+    // Only origins without a rule are trusted; existing rules, such as an
-+    // HTTPS-only rule of the row's domain, are left as they are.
-+    if (edit.evaluation.level == TrustLevel::kDefault &&
-+        edit.secure_scheme_rule && !row.origin_key) {
-+      // The domain key would also override the rule for the whole https
-+      // scheme that decides for the https origins: trust the http origins
-+      // one by one.
-+      for (const GURL& url : row.insecure_urls) {
-+        service->SetRule(url::Origin::Create(url).Serialize(),
-+                         TrustLevel::kTrusted, 0, /*temporary=*/true);
++    // Only origins without a rule are trusted, and only under a key that
++    // takes precedence over no rule that decides for another origin of the
++    // row. Otherwise they are trusted one by one.
++    std::vector<GURL> trust;
++    std::vector<std::string> rule_keys;
++    std::vector<bool> rule_secure;
++    for (const GURL& url : row.urls) {
++      Evaluation evaluation = service->Evaluate(url, state.top_url);
++      if (evaluation.level == TrustLevel::kDefault) {
++        trust.push_back(url);
++      } else if (!evaluation.key.empty()) {
++        rule_keys.push_back(evaluation.key);
++        rule_secure.push_back(script_blocker::IsSecureScheme(url));
 +      }
-+    } else if (edit.evaluation.level == TrustLevel::kDefault) {
-+      service->SetRule(edit.key, TrustLevel::kTrusted, 0, /*temporary=*/true);
-+    } else if (edit.secure_default && !row.origin_key) {
-+      // A rule decides for the http origins only (e.g. a rule for the whole
-+      // http scheme): trust the https origins.
-+      service->SetRule(
-+          base::StrCat({script_blocker::kSecureKeyPrefix, row.domain}),
-+          TrustLevel::kTrusted, 0, /*temporary=*/true);
++    }
++    if (trust.empty()) {
+       continue;
      }
 -    service->SetRule(script_blocker::EditKey(evaluation, row.url),
 -                     TrustLevel::kTrusted, 0, /*temporary=*/true);
++    auto overrides_rule = [&](std::string_view key) {
++      bool secure_only = key.starts_with(script_blocker::kSecureKeyPrefix);
++      for (size_t i = 0; i < rule_keys.size(); ++i) {
++        // A temporary rule would also shadow a rule under the same key.
++        if (rule_keys[i] == key ||
++            ((!secure_only || rule_secure[i]) &&
++             script_blocker::TakesPrecedence(key, rule_keys[i]))) {
++          return true;
++        }
++      }
++      return false;
++    };
++    bool all_secure = std::ranges::all_of(trust, [](const GURL& url) {
++      return script_blocker::IsSecureScheme(url);
++    });
++    std::string secure_key =
++        base::StrCat({script_blocker::kSecureKeyPrefix, row.domain});
++    if (!row.origin_key && !overrides_rule(edit.key) &&
++        (all_secure ||
++         !edit.key.starts_with(script_blocker::kSecureKeyPrefix))) {
++      service->SetRule(edit.key, TrustLevel::kTrusted, 0, /*temporary=*/true);
++    } else if (!row.origin_key && all_secure && !overrides_rule(secure_key)) {
++      service->SetRule(secure_key, TrustLevel::kTrusted, 0,
++                       /*temporary=*/true);
++    } else {
++      for (const GURL& url : trust) {
++        service->SetRule(url::Origin::Create(url).Serialize(),
++                         TrustLevel::kTrusted, 0, /*temporary=*/true);
++      }
++    }
    }
  }
  

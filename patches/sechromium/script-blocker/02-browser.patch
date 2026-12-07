@@ -414,10 +414,10 @@ index 0000000..0eec245
 +#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_CAPABILITY_H_
 diff --git a/chrome/browser/sechromium/script_blocker/policy.cc b/chrome/browser/sechromium/script_blocker/policy.cc
 new file mode 100644
-index 0000000..199f4d8
+index 0000000..ee3c18a
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/policy.cc
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,454 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -759,11 +759,9 @@ index 0000000..199f4d8
 +    if (!capabilities) {
 +      return;
 +    }
-+    SiteRule rule;
-+    rule.level = TrustLevel::kCustom;
 +    // Outside of |context_key| the site keeps what it had so far. A
-+    // permanent rule is based on the permanent rule only, so that a
-+    // temporary grant does not become permanent.
++    // permanent rule only builds on permanent rules, so that a temporary
++    // grant does not become permanent.
 +    const SiteRule* existing = nullptr;
 +    if (temporary) {
 +      bool unused;
@@ -771,11 +769,16 @@ index 0000000..199f4d8
 +    } else if (it != target.end()) {
 +      existing = &it->second;
 +    }
-+    rule.capabilities = existing
-+                            ? (existing->level == TrustLevel::kCustom
-+                                   ? existing->capabilities
-+                                   : PresetCapabilities(existing->level))
-+                            : default_capabilities;
++    SiteRule rule;
++    if (existing && existing->level == TrustLevel::kCustom) {
++      // Keeps the contextual overrides of the rule it shadows.
++      rule = *existing;
++    } else if (existing) {
++      rule.capabilities = PresetCapabilities(existing->level);
++    } else {
++      rule.capabilities = InheritedCapabilities(key, temporary);
++    }
++    rule.level = TrustLevel::kCustom;
 +    it = target.insert_or_assign(key, std::move(rule)).first;
 +  }
 +  if (capabilities) {
@@ -797,6 +800,33 @@ index 0000000..199f4d8
 +
 +void Policy::RevokeTemporary() {
 +  temporary_sites.clear();
++}
++
++CapabilitySet Policy::InheritedCapabilities(std::string_view key,
++                                            bool include_temporary) const {
++  // A URL that |key| matches; rules broader than |key| decide for it as long
++  // as there is no rule under |key|.
++  GURL url;
++  if (key.find("://") != std::string_view::npos) {
++    url = GURL(key);
++  } else if (key.starts_with(kSecureKeyPrefix)) {
++    url = GURL(
++        base::StrCat({"https://", key.substr(kSecureKeyPrefix.size()), "/"}));
++  } else if (!IsSchemeKey(key)) {
++    url = GURL(base::StrCat({"http://", key, "/"}));
++  }
++  if (!url.is_valid()) {
++    return default_capabilities;
++  }
++  Policy broader = *this;
++  broader.enforced = true;
++  broader.auto_allow_top = false;
++  broader.sites.erase(std::string(key));
++  broader.temporary_sites.erase(std::string(key));
++  if (!include_temporary) {
++    broader.temporary_sites.clear();
++  }
++  return broader.Evaluate(url, GURL()).capabilities;
 +}
 +
 +base::DictValue Policy::ToPolicyDict() const {
@@ -844,10 +874,10 @@ index 0000000..199f4d8
 +}  // namespace script_blocker
 diff --git a/chrome/browser/sechromium/script_blocker/policy.h b/chrome/browser/sechromium/script_blocker/policy.h
 new file mode 100644
-index 0000000..38822c7
+index 0000000..17287bb
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/policy.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,161 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -974,13 +1004,21 @@ index 0000000..38822c7
 +               CapabilitySet custom_capabilities,
 +               bool temporary);
 +  // Sets or clears a contextual override of the custom rule under |key|.
-+  // Creates a custom rule with no capabilities if there is none.
++  // Without a custom rule under |key|, one is created that keeps outside of
++  // the context what the site had so far: a copy of the custom rule a
++  // temporary change shadows, the preset of a rule of another level, or what
++  // broader rules give the site. A permanent change only builds on permanent
++  // rules and drops a temporary rule under the same key.
 +  void SetContextualRule(const std::string& key,
 +                         const std::string& context_key,
 +                         std::optional<CapabilitySet> capabilities,
 +                         bool temporary);
 +  void RemoveRule(const std::string& key);
 +  void RevokeTemporary();
++  // What rules broader than |key| give a site under |key| outside of any
++  // context, with or without temporary rules.
++  CapabilitySet InheritedCapabilities(std::string_view key,
++                                      bool include_temporary) const;
 +
 +  // Serializes the permanent part in the policy file format:
 +  // {DEFAULT, TRUSTED, UNTRUSTED, sites: {trusted, untrusted, custom},
@@ -1868,10 +1906,10 @@ index 0000000..095b977
 +#endif  // CHROME_BROWSER_SECHROMIUM_SCRIPT_BLOCKER_SCRIPT_BLOCKER_PAGE_DATA_H_
 diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_service.cc b/chrome/browser/sechromium/script_blocker/script_blocker_service.cc
 new file mode 100644
-index 0000000..8edd99b
+index 0000000..effc90a
 --- /dev/null
 +++ b/chrome/browser/sechromium/script_blocker/script_blocker_service.cc
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,267 @@
 +// Copyright 2026 The Sechromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2010,10 +2048,14 @@ index 0000000..8edd99b
 +    bool temporary) {
 +  if (is_incognito()) {
 +    if (temporary) {
++      // |policy_| holds the parent's rules, its temporary ones included, and
++      // ours: the new rule builds on what applies in this profile.
 +      Policy own = policy_;
-+      own.temporary_sites = std::move(own_temporary_sites_);
 +      own.SetContextualRule(key, context_key, capabilities, true);
-+      own_temporary_sites_ = std::move(own.temporary_sites);
++      if (auto it = own.temporary_sites.find(key);
++          it != own.temporary_sites.end()) {
++        own_temporary_sites_.insert_or_assign(key, std::move(it->second));
++      }
 +      OnParentChanged();
 +      return;
 +    }
