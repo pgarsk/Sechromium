@@ -38,14 +38,13 @@
 #
 # The sheet groups origins by the key under which their rule is edited
 # instead of by registrable domain. Origins without a rule of their own share
-# one row per registrable domain and key kind: https origins are edited under
-# the HTTPS-only key ("§:example.com"), http origins under the plain key, so
-# http and https origins of a domain now get separate rows, each with its own
-# badge count (if both are listed, the http row is labelled
-# "http://example.com"). An origin
-# with its own rule (e.g. an UNTRUSTED subdomain of a TRUSTED site) gets its
-# own row, status and badge count instead of being shown with the status of
-# the first origin of its domain.
+# one row per registrable domain, http and https origins included. A row that
+# lists both schemes is edited under the plain domain key, which covers both;
+# an existing HTTPS-only rule of the domain ("§:example.com") gets the same
+# change, so one choice applies to the whole row. An origin with its own rule
+# (e.g. an UNTRUSTED subdomain of a TRUSTED site) gets its own row, status and
+# badge count instead of being shown with the status of the first origin of
+# its domain.
 #
 # "Trust page temporarily" trusts every listed DEFAULT site, so it now also
 # covers the script sites of blocked pages that were missing before.
@@ -84,8 +83,139 @@ index 2d09bc1..db583a8 100644
    bool IsPiPWindow(content::WebContents* web_contents) override;
  
    // content::WebContentsObserver:
+diff --git a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
+index 56cad18..e10bbb9 100644
+--- a/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
++++ b/chrome/browser/sechromium/android/java/src/org/chromium/chrome/browser/sechromium/script_blocker/ScriptBlockerSheetContent.java
+@@ -223,6 +223,7 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+     private void addRow(JSONObject row, String topKey, String topDomain) {
+         String domain = row.optString("domain");
+         String key = row.optString("key");
++        String extraKey = row.optString("extraKey");
+         int level = row.optInt("level");
+         boolean temporary = row.optBoolean("temporary");
+         boolean autoTrusted = row.optBoolean("autoTrusted");
+@@ -312,6 +313,7 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+                         applyChoice(
+                                 position,
+                                 key,
++                                extraKey,
+                                 domain,
+                                 capabilities,
+                                 temporary,
+@@ -334,6 +336,7 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+                     v ->
+                             editCustom(
+                                     key,
++                                    extraKey,
+                                     domain,
+                                     capabilities,
+                                     temporary,
+@@ -345,6 +348,17 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+         }
+     }
+ 
++    /**
++     * Sets the rule of a row. A row that lists http and https origins of a domain may have a second
++     * key (the HTTPS-only rule of the domain) that gets the same rule.
++     */
++    private void setRule(String key, String extraKey, int level, int capabilities, boolean temp) {
++        ScriptBlockerBridge.setRule(profile(), key, level, capabilities, temp);
++        if (!extraKey.isEmpty()) {
++            ScriptBlockerBridge.setRule(profile(), extraKey, level, capabilities, temp);
++        }
++    }
++
+     private static int currentChoice(int level, boolean temporary, boolean autoTrusted) {
+         if (autoTrusted) return CHOICE_DEFAULT;
+         switch (level) {
+@@ -362,6 +376,7 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+     private void applyChoice(
+             int choice,
+             String key,
++            String extraKey,
+             String domain,
+             int capabilities,
+             boolean temporary,
+@@ -371,24 +386,28 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+             String contextKey) {
+         switch (choice) {
+             case CHOICE_DEFAULT:
+-                ScriptBlockerBridge.setRule(
+-                        profile(), key, ScriptBlockerBridge.LEVEL_DEFAULT, 0, false);
++                setRule(key, extraKey, ScriptBlockerBridge.LEVEL_DEFAULT, 0, false);
+                 break;
+             case CHOICE_TRUSTED_TEMPORARY:
+-                ScriptBlockerBridge.setRule(
+-                        profile(), key, ScriptBlockerBridge.LEVEL_TRUSTED, 0, true);
++                setRule(key, extraKey, ScriptBlockerBridge.LEVEL_TRUSTED, 0, true);
+                 break;
+             case CHOICE_TRUSTED:
+-                ScriptBlockerBridge.setRule(
+-                        profile(), key, ScriptBlockerBridge.LEVEL_TRUSTED, 0, false);
++                setRule(key, extraKey, ScriptBlockerBridge.LEVEL_TRUSTED, 0, false);
+                 break;
+             case CHOICE_UNTRUSTED:
+-                ScriptBlockerBridge.setRule(
+-                        profile(), key, ScriptBlockerBridge.LEVEL_UNTRUSTED, 0, false);
++                setRule(key, extraKey, ScriptBlockerBridge.LEVEL_UNTRUSTED, 0, false);
+                 break;
+             case CHOICE_CUSTOM:
+                 editCustom(
+-                        key, domain, capabilities, temporary, topKey, topDomain, isTop, contextKey);
++                        key,
++                        extraKey,
++                        domain,
++                        capabilities,
++                        temporary,
++                        topKey,
++                        topDomain,
++                        isTop,
++                        contextKey);
+                 return;
+             default:
+                 return;
+@@ -399,6 +418,7 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+ 
+     private void editCustom(
+             String key,
++            String extraKey,
+             String domain,
+             int capabilities,
+             boolean temporary,
+@@ -428,15 +448,23 @@ final class ScriptBlockerSheetContent implements BottomSheetContent {
+                 (chosen, options) -> {
+                     boolean temp = options[0];
+                     boolean contextual = offerContext && options[1];
+-                    if (contextual) {
+-                        ScriptBlockerBridge.setContextualRule(profile(), key, topKey, chosen, temp);
+-                    } else {
+-                        if (!contextKey.isEmpty()) {
++                    for (String target : new String[] {key, extraKey}) {
++                        if (target.isEmpty()) continue;
++                        if (contextual) {
+                             ScriptBlockerBridge.setContextualRule(
+-                                    profile(), key, contextKey, -1, temp);
++                                    profile(), target, topKey, chosen, temp);
++                        } else {
++                            if (!contextKey.isEmpty()) {
++                                ScriptBlockerBridge.setContextualRule(
++                                        profile(), target, contextKey, -1, temp);
++                            }
++                            ScriptBlockerBridge.setRule(
++                                    profile(),
++                                    target,
++                                    ScriptBlockerBridge.LEVEL_CUSTOM,
++                                    chosen,
++                                    temp);
+                         }
+-                        ScriptBlockerBridge.setRule(
+-                                profile(), key, ScriptBlockerBridge.LEVEL_CUSTOM, chosen, temp);
+                     }
+                     mChanged = true;
+                     render();
 diff --git a/chrome/browser/sechromium/android/script_blocker_bridge.cc b/chrome/browser/sechromium/android/script_blocker_bridge.cc
-index 04d47e8..4a9680f 100644
+index 04d47e8..b6a040c 100644
 --- a/chrome/browser/sechromium/android/script_blocker_bridge.cc
 +++ b/chrome/browser/sechromium/android/script_blocker_bridge.cc
 @@ -10,6 +10,7 @@
@@ -96,7 +226,7 @@ index 04d47e8..4a9680f 100644
  #include "base/values.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/sechromium/script_blocker/script_blocker_page_data.h"
-@@ -27,9 +28,25 @@ namespace script_blocker {
+@@ -27,16 +28,71 @@ namespace script_blocker {
  
  namespace {
  
@@ -115,16 +245,62 @@ index 04d47e8..4a9680f 100644
 +
 +// One row of the toolbar sheet: the origins of a page whose rule is changed
 +// under the same key. Origins without a rule of their own share a row per
-+// registrable domain and key kind: https origins get the HTTPS-only key
-+// ("§:example.com"), other origins the plain key, so http and https origins of
-+// a domain are listed in separate rows. An origin with its own rule (e.g. a
-+// subdomain) gets a row, a status and a place in the blocked count of its own.
++// registrable domain; http and https origins of a domain share that row (their
++// keys differ only in the HTTPS-only prefix "§:"). An origin with its own rule
++// (e.g. a subdomain) gets a row, a status and a place in the blocked count of
++// its own.
  struct SiteRow {
-+  std::string key;
    std::string domain;
++  // The first origin of the row, and the first https and the first other
++  // origin, if any.
    GURL url;
++  GURL secure_url;
++  GURL insecure_url;
    bool is_top = false;
-@@ -44,18 +61,22 @@ struct PageState {
+   CapabilitySet blocked = 0;
+   CapabilitySet allowed = 0;
+ };
+ 
++// How a row is shown and changed.
++struct RowEdit {
++  // The evaluation shown for the row.
++  Evaluation evaluation;
++  // The key a change from the sheet is written to.
++  std::string key;
++  // A second key that gets the same change: the HTTPS-only rule of a row that
++  // also lists http origins, so that one choice applies to both schemes.
++  std::string extra_key;
++  // The capabilities all origins of the row have.
++  CapabilitySet capabilities = 0;
++};
++
++RowEdit GetRowEdit(const SiteRow& row,
++                   const ScriptBlockerService& service,
++                   const GURL& top_url) {
++  RowEdit edit;
++  if (row.secure_url.is_valid() && row.insecure_url.is_valid()) {
++    // Mixed row: the plain key covers both schemes. An HTTPS-only rule of
++    // the domain would still decide for https, so it follows the change.
++    Evaluation secure = service.Evaluate(row.secure_url, top_url);
++    edit.evaluation = service.Evaluate(row.insecure_url, top_url);
++    edit.key = EditKey(edit.evaluation, row.insecure_url);
++    std::string secure_key = EditKey(secure, row.secure_url);
++    if (secure_key != edit.key && secure.key == secure_key) {
++      edit.extra_key = secure_key;
++    }
++    edit.capabilities = edit.evaluation.capabilities & secure.capabilities;
++    return edit;
++  }
++  edit.evaluation = service.Evaluate(row.url, top_url);
++  edit.key = EditKey(edit.evaluation, row.url);
++  edit.capabilities = edit.evaluation.capabilities;
++  return edit;
++}
++
+ struct PageState {
+   GURL top_url;
+   std::vector<SiteRow> rows;
+@@ -44,23 +100,31 @@ struct PageState {
  
  void AddOrigin(PageState& state,
                 std::map<std::string, size_t>& index,
@@ -140,40 +316,27 @@ index 04d47e8..4a9680f 100644
    }
 -  auto [it, inserted] = index.try_emplace(domain, state.rows.size());
 +  std::string key = EditKey(service.Evaluate(url, state.top_url), url);
++  if (key.starts_with(kSecureKeyPrefix)) {
++    key.erase(0, kSecureKeyPrefix.size());
++  }
 +  auto [it, inserted] = index.try_emplace(key, state.rows.size());
    if (inserted) {
      SiteRow row;
 -    row.domain = domain;
-+    row.key = key;
-+    row.domain = key.starts_with(kSecureKeyPrefix)
-+                     ? key.substr(kSecureKeyPrefix.size())
-+                     : key;
++    row.domain = key;
      row.url = url;
      row.is_top = is_top;
      state.rows.push_back(std::move(row));
-@@ -65,6 +86,21 @@ void AddOrigin(PageState& state,
+   }
+   SiteRow& row = state.rows[it->second];
++  GURL& scheme_url = IsSecureScheme(url) ? row.secure_url : row.insecure_url;
++  if (!scheme_url.is_valid()) {
++    scheme_url = url;
++  }
+   row.blocked |= blocked;
    row.allowed |= allowed;
  }
- 
-+// Rows whose keys differ only in "§:" (HTTPS only) are told apart by the
-+// scheme of the row that is not HTTPS only.
-+void DisambiguateLabels(PageState& state) {
-+  std::map<std::string, int> uses;
-+  for (const SiteRow& row : state.rows) {
-+    ++uses[row.domain];
-+  }
-+  for (SiteRow& row : state.rows) {
-+    if (uses[row.domain] > 1 && !row.key.starts_with(kSecureKeyPrefix) &&
-+        row.key.find("://") == std::string::npos) {
-+      row.domain = base::StrCat({row.url.scheme(), "://", row.domain});
-+    }
-+  }
-+}
-+
- PageState GetPageState(content::WebContents* web_contents,
-                        const ScriptBlockerService& service) {
-   PageState state;
-@@ -77,16 +113,17 @@ PageState GetPageState(content::WebContents* web_contents,
+@@ -77,14 +141,14 @@ PageState GetPageState(content::WebContents* web_contents,
          HasCapability(service.GetCapabilities(state.top_url, state.top_url),
                        Capability::kScript);
      CapabilitySet bit = CapabilityBit(Capability::kScript);
@@ -191,11 +354,16 @@ index 04d47e8..4a9680f 100644
 +                origin.allowed, /*is_top=*/false);
      }
    }
-+  DisambiguateLabels(state);
    return state;
- }
- 
-@@ -101,17 +138,6 @@ int CountBlocked(const PageState& state, const ScriptBlockerService& service) {
+@@ -94,24 +158,13 @@ int CountBlocked(const PageState& state, const ScriptBlockerService& service) {
+   int count = 0;
+   for (const SiteRow& row : state.rows) {
+     // A site that was allowed since the page loaded is not counted.
+-    if (row.blocked & ~service.GetCapabilities(row.url, state.top_url)) {
++    if (row.blocked & ~GetRowEdit(row, service, state.top_url).capabilities) {
+       ++count;
+     }
+   }
    return count;
  }
  
@@ -213,6 +381,70 @@ index 04d47e8..4a9680f 100644
  std::string ToJson(const base::DictValue& dict) {
    return base::WriteJson(dict).value_or("{}");
  }
+@@ -177,23 +230,25 @@ static std::string JNI_ScriptBlockerBridge_GetPageState(
+ 
+   base::ListValue rows;
+   for (const script_blocker::SiteRow& row : state.rows) {
+-    Evaluation evaluation = service->Evaluate(row.url, state.top_url);
+-    std::string key = script_blocker::EditKey(evaluation, row.url);
+-    rows.Append(
+-        base::DictValue()
+-            .Set("domain", row.domain)
+-            .Set("url", row.url.spec())
+-            .Set("key", key)
+-            .Set("secureKey", key.starts_with(script_blocker::kSecureKeyPrefix))
+-            .Set("canBeSecure", script_blocker::IsSecureScheme(row.url))
+-            .Set("level", static_cast<int>(evaluation.level))
+-            .Set("temporary", evaluation.temporary)
+-            .Set("autoTrusted", evaluation.auto_trusted)
+-            .Set("capabilities", static_cast<int>(evaluation.capabilities))
+-            .Set("contextKey", evaluation.context_key)
+-            .Set("blocked", static_cast<int>(row.blocked))
+-            .Set("allowed", static_cast<int>(row.allowed))
+-            .Set("isTop", row.is_top));
++    script_blocker::RowEdit edit =
++        script_blocker::GetRowEdit(row, *service, state.top_url);
++    const Evaluation& evaluation = edit.evaluation;
++    rows.Append(base::DictValue()
++                    .Set("domain", row.domain)
++                    .Set("url", row.url.spec())
++                    .Set("key", edit.key)
++                    .Set("extraKey", edit.extra_key)
++                    .Set("secureKey",
++                         edit.key.starts_with(script_blocker::kSecureKeyPrefix))
++                    .Set("canBeSecure", !row.insecure_url.is_valid())
++                    .Set("level", static_cast<int>(evaluation.level))
++                    .Set("temporary", evaluation.temporary)
++                    .Set("autoTrusted", evaluation.auto_trusted)
++                    .Set("capabilities", static_cast<int>(edit.capabilities))
++                    .Set("contextKey", evaluation.context_key)
++                    .Set("blocked", static_cast<int>(row.blocked))
++                    .Set("allowed", static_cast<int>(row.allowed))
++                    .Set("isTop", row.is_top));
+   }
+   return script_blocker::ToJson(
+       base::DictValue()
+@@ -214,12 +269,16 @@ static void JNI_ScriptBlockerBridge_TrustPageTemporarily(
+   script_blocker::PageState state =
+       script_blocker::GetPageState(web_contents, *service);
+   for (const script_blocker::SiteRow& row : state.rows) {
+-    Evaluation evaluation = service->Evaluate(row.url, state.top_url);
+-    if (evaluation.level != TrustLevel::kDefault) {
++    script_blocker::RowEdit edit =
++        script_blocker::GetRowEdit(row, *service, state.top_url);
++    if (edit.evaluation.level != TrustLevel::kDefault) {
+       continue;
+     }
+-    service->SetRule(script_blocker::EditKey(evaluation, row.url),
+-                     TrustLevel::kTrusted, 0, /*temporary=*/true);
++    service->SetRule(edit.key, TrustLevel::kTrusted, 0, /*temporary=*/true);
++    if (!edit.extra_key.empty()) {
++      service->SetRule(edit.extra_key, TrustLevel::kTrusted, 0,
++                       /*temporary=*/true);
++    }
+   }
+ }
+ 
 diff --git a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc b/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
 index 24810f3..765f81c 100644
 --- a/chrome/browser/sechromium/script_blocker/script_blocker_hooks.cc
